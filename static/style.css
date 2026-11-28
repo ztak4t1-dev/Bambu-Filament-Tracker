@@ -351,6 +351,14 @@ body {
     z-index: 1;
 }
 
+.spool-icon.unmeasured::after {
+    content: '?';
+    display: grid;
+    place-items: center;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+}
+
 .spool-card:hover .spool-icon::after {
     background: var(--card-hover);
 }

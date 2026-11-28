@@ -96,7 +96,7 @@ function spoolStatus(spool) {
 }
 
 function iconFill(spool) {
-    if (spool.source === 'external') return spool.remain_percent ?? 100;
+    if (spool.source === 'external') return spool.remain_percent ?? null;
     return spool.is_rfid === 0 ? 100 : spool.remain_percent;
 }
 
@@ -112,7 +112,12 @@ function createSpoolIcon(colorHex, remainPercent, size) {
     if (isTransparent(colorHex)) el.classList.add('transparent');
     el.style.width = size + 'px';
     el.style.height = size + 'px';
-    el.style.background = `conic-gradient(${color} 0% ${pct}%, #333 ${pct}% 100%)`;
+    if (remainPercent === null) {
+        el.classList.add('unmeasured');
+        el.style.backgroundColor = color;
+    } else {
+        el.style.background = `conic-gradient(${color} 0% ${pct}%, #333 ${pct}% 100%)`;
+    }
     return el;
 }
 
@@ -394,7 +399,8 @@ function createEmptyCard(slot, inUse) {
 
     const label = document.createElement('div');
     label.className = 'empty-label';
-    label.textContent = slot === null ? 'External spool not reported' : inUse ? 'Material not reported' : 'Empty';
+    label.textContent = slot === null ? 'External spool not reported' : 'Empty';
+    if (inUse) label.textContent = slot === null ? 'Material and color not reported' : 'Material not reported';
     card.appendChild(label);
     if (inUse) markInUse(card);
 
