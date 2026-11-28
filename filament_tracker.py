@@ -30,6 +30,8 @@ import logging
 import hmac
 import threading
 import random
+import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
@@ -70,6 +72,8 @@ class FilamentTracker:
 
         self._init_db()
         self._app = self._create_flask_app()
+        if bridge and hasattr(bridge, 'on_external_spool'):
+            bridge.on_external_spool(self.update_external_spool)
 
         if self.test_mode:
             self._generate_test_data()
@@ -79,8 +83,7 @@ class FilamentTracker:
     # =========================================================================
 
     def _init_db(self):
-        with self._db_lock:
-            conn = sqlite3.connect(self.db_path)
+        with self._db_lock, closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS spools (
                     tray_uuid       TEXT PRIMARY KEY,
@@ -118,18 +121,28 @@ class FilamentTracker:
                     job_name        TEXT,
                     FOREIGN KEY (tray_uuid) REFERENCES spools(tray_uuid)
                 );
+
+                CREATE TABLE IF NOT EXISTS spool_mount_events (
+                    id INTEGER PRIMARY KEY,
+                    tray_uuid TEXT NOT NULL REFERENCES spools(tray_uuid),
+                    event_type TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS spool_mount_history ON spool_mount_events(tray_uuid, id);
             """)
             # Add columns if upgrading from older schema
             _MIGRATION_COLUMNS = {
                 "is_rfid": "INTEGER DEFAULT 1",
                 "weight_offset": "INTEGER DEFAULT 0",
+                "source": "TEXT NOT NULL DEFAULT 'ams'",
+                "external_pending": "TEXT",
             }
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(spools)")}
             for col, col_type in _MIGRATION_COLUMNS.items():
-                try:
+                if col not in existing:
                     conn.execute(f"ALTER TABLE spools ADD COLUMN {col} {col_type}")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
-            conn.close()
+            conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS mounted_external ON spools(source)
+                            WHERE source = 'external' AND is_active = 1""")
 
     def _get_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -144,6 +157,81 @@ class FilamentTracker:
                 logger.info("Filament Tracker: test database cleaned up")
         except Exception as e:
             logger.error(f"Failed to clean up test database: {e}")
+
+    @staticmethod
+    def _mounted_external(conn):
+        return conn.execute("SELECT * FROM spools WHERE source = 'external' AND is_active = 1").fetchone()
+
+    @staticmethod
+    def _unmount_external(conn, row, now):
+        if row is not None:
+            conn.execute("UPDATE spools SET is_active = 0, external_pending = NULL WHERE tray_uuid = ?",
+                         (row["tray_uuid"],))
+            conn.execute("INSERT INTO spool_mount_events (tray_uuid, event_type, timestamp) VALUES (?, 'unmounted', ?)",
+                         (row["tray_uuid"], now))
+
+    def _mount_external(self, conn, current, metadata, now, target=None, pending=None):
+        """Move the holder to one inventory roll in the caller's transaction."""
+        self._unmount_external(conn, current, now)
+        pending_json = json.dumps(pending) if pending else None
+        if target:
+            tray_uuid = target['tray_uuid']
+            conn.execute("""UPDATE spools SET is_active = 1, last_seen = ?, external_pending = ?
+                            WHERE tray_uuid = ?""", (now, pending_json, tray_uuid))
+        else:
+            tray_uuid = 'EXTERNAL_' + uuid.uuid4().hex
+            # Legacy spools tables require values for type, color and nominal weight.
+            # Empty strings and zero represent unreported fields for this source.
+            conn.execute("""INSERT INTO spools
+                (tray_uuid, source, material_type, color_hex, spool_weight, remain_percent, diameter,
+                 first_seen, last_seen, is_active, is_rfid, external_pending)
+                VALUES (?, 'external', ?, ?, 0, NULL, NULL, ?, ?, 1, 0, ?)""",
+                (tray_uuid, metadata.get('material_type') or '', metadata.get('color_hex') or '',
+                 now, now, pending_json))
+        conn.execute("INSERT INTO spool_mount_events (tray_uuid, event_type, timestamp) VALUES (?, 'mounted', ?)",
+                     (tray_uuid, now))
+        return tray_uuid
+
+    def update_external_spool(self, changes, tray_now):
+        """Persist X1C holder deltas. Selecting the AMS does not remove the external roll."""
+        selected = str(tray_now) == '254' if tray_now is not None else self._tray_now == 254
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        with self._db_lock, closing(self._get_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._mounted_external(conn)
+            fields = ('material_type', 'color_hex')
+            changes = dict(changes or {})
+            cleared = all(key in changes and changes[key] is None for key in fields)
+            if cleared and not selected:
+                self._unmount_external(conn, current, now)
+                return
+            if current is None:
+                if any(changes.values()) or selected:
+                    self._mount_external(conn, None, changes, now)
+                return
+
+            pending = json.loads(current['external_pending'] or '{}')
+            conflict = False
+            for key, value in list(changes.items()):
+                if key in pending:
+                    # Re-mounting a known roll can precede a printer setting change.
+                    # Ignore repeats of its predecessor's setting until the printer catches up.
+                    if pending[key] != (current[key] or None) and value == pending[key]:
+                        changes.pop(key)
+                    else:
+                        del pending[key]
+                elif value and current[key] and value != current[key]:
+                    conflict = True
+            if conflict:
+                # A delta describing a different roll may include only one field.
+                # Wait for the other field; the old roll's color/type does not identify the new one.
+                self._mount_external(conn, current, changes, now)
+                return
+            material = changes.get('material_type', current['material_type']) or ''
+            color = changes.get('color_hex', current['color_hex']) or ''
+            conn.execute("""UPDATE spools SET material_type = ?, color_hex = ?, last_seen = ?, external_pending = ?
+                            WHERE tray_uuid = ?""", (material, color, now, json.dumps(pending) if pending else None,
+                                                     current['tray_uuid']))
 
     # =========================================================================
     # AMS Data Processing
@@ -320,11 +408,11 @@ class FilamentTracker:
                     if active_uuids:
                         placeholders = ','.join('?' * len(active_uuids))
                         conn.execute(
-                            f"UPDATE spools SET is_active = 0 WHERE is_active = 1 AND tray_uuid NOT IN ({placeholders})",
+                            f"UPDATE spools SET is_active = 0 WHERE source = 'ams' AND is_active = 1 AND tray_uuid NOT IN ({placeholders})",
                             list(active_uuids)
                         )
                     else:
-                        conn.execute("UPDATE spools SET is_active = 0 WHERE is_active = 1")
+                        conn.execute("UPDATE spools SET is_active = 0 WHERE source = 'ams' AND is_active = 1")
 
                     conn.commit()
                 finally:
@@ -560,6 +648,40 @@ class FilamentTracker:
                 finally:
                     conn.close()
 
+        @app.route('/api/external-spool/replace', methods=['POST'])
+        def api_external_replace():
+            auth_error = require_api_key()
+            if auth_error:
+                return auth_error
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({"error": "Expected a JSON object"}), 400
+            if 'tray_uuid' in data and (not isinstance(data['tray_uuid'], str) or not data['tray_uuid']):
+                return jsonify({"error": "Invalid spool ID"}), 400
+            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+            with tracker._db_lock, closing(tracker._get_conn()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = tracker._mounted_external(conn)
+                current_id = current['tray_uuid'] if current else None
+                if 'expected_tray_uuid' in data and data['expected_tray_uuid'] != current_id:
+                    return jsonify({"error": "The mounted spool changed. Refresh and try again."}), 409
+                target = None
+                if 'tray_uuid' in data:
+                    target = conn.execute("SELECT * FROM spools WHERE source = 'external' AND tray_uuid = ?",
+                                          (data['tray_uuid'],)).fetchone()
+                    if target is None:
+                        return jsonify({"error": "Stored external spool not found"}), 404
+                    if target['tray_uuid'] == current_id:
+                        return jsonify(tracker._spool_to_dict(target))
+                metadata = {key: (current[key] or None) if current else None
+                            for key in ('material_type', 'color_hex')}
+                # Metadata inherited by a new roll is provisional until the printer reports it.
+                pending = metadata if target is None else {
+                    key: value for key, value in metadata.items() if value != (target[key] or None)
+                }
+                tracker._mount_external(conn, current, metadata, now, target=target, pending=pending)
+                return jsonify(tracker._spool_to_dict(tracker._mounted_external(conn)))
+
         @app.route('/api/spools/<tray_uuid>')
         def api_spool_detail(tray_uuid):
             with tracker._db_lock:
@@ -573,7 +695,10 @@ class FilamentTracker:
                         "SELECT * FROM usage_history WHERE tray_uuid = ? ORDER BY timestamp",
                         (tray_uuid,)
                     ).fetchall()
-                    spool["history"] = [dict(h) for h in history]
+                    spool["history"] = [tracker._history_to_dict(h) for h in history]
+                    spool["events"] = [dict(event) for event in conn.execute("""
+                        SELECT event_type, timestamp FROM spool_mount_events WHERE tray_uuid = ? ORDER BY id DESC
+                    """, (tray_uuid,))]
                     return jsonify(spool)
                 finally:
                     conn.close()
@@ -587,7 +712,7 @@ class FilamentTracker:
                         "SELECT * FROM usage_history WHERE tray_uuid = ? ORDER BY timestamp",
                         (tray_uuid,)
                     ).fetchall()
-                    return jsonify([dict(r) for r in rows])
+                    return jsonify([tracker._history_to_dict(r) for r in rows])
                 finally:
                     conn.close()
 
@@ -605,12 +730,23 @@ class FilamentTracker:
             if not updates:
                 return jsonify({"error": "No valid fields to update"}), 400
 
-            set_clause = ', '.join(f"{k} = ?" for k in updates)
-            values = list(updates.values()) + [tray_uuid]
-
             with tracker._db_lock:
                 conn = tracker._get_conn()
                 try:
+                    spool = conn.execute("SELECT source, remain_percent FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
+                    if not spool:
+                        return jsonify({"error": "Not found"}), 404
+                    if spool['source'] == 'external' and 'remain_percent' in updates:
+                        percent = updates['remain_percent']
+                        if percent is not None and (type(percent) is not int or not 0 <= percent <= 100):
+                            return jsonify({"error": "Remaining percentage must be an integer from 0 to 100 or null"}), 400
+                        if percent is not None and percent != spool['remain_percent']:
+                            # Older databases require numeric grams. -1 represents an unmeasured value.
+                            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                            conn.execute("""INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams)
+                                            VALUES (?, ?, ?, -1)""", (tray_uuid, now, percent))
+                    set_clause = ', '.join(f"{k} = ?" for k in updates)
+                    values = list(updates.values()) + [tray_uuid]
                     conn.execute(f"UPDATE spools SET {set_clause} WHERE tray_uuid = ?", values)
                     conn.commit()
                     row = conn.execute("SELECT * FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
@@ -630,6 +766,7 @@ class FilamentTracker:
                     if not row:
                         return jsonify({"error": "Spool not found"}), 404
                     conn.execute("DELETE FROM usage_history WHERE tray_uuid = ?", (tray_uuid,))
+                    conn.execute("DELETE FROM spool_mount_events WHERE tray_uuid = ?", (tray_uuid,))
                     conn.execute("DELETE FROM spools WHERE tray_uuid = ?", (tray_uuid,))
                     conn.commit()
                     return jsonify({"ok": True})
@@ -673,6 +810,10 @@ class FilamentTracker:
                 })
             status["ams_info"] = {str(k): v for k, v in tracker._ams_info.items()}
             status["tray_now"] = tracker._tray_now
+            with tracker._db_lock, closing(tracker._get_conn()) as conn:
+                mounted = tracker._mounted_external(conn)
+                if mounted:
+                    status["external_spool"] = {key: mounted[key] or None for key in ('tray_uuid', 'material_type', 'color_hex')}
             return jsonify(status)
 
         @app.route('/api/alerts')
@@ -716,8 +857,21 @@ class FilamentTracker:
 
         return app
 
+    @staticmethod
+    def _history_to_dict(row) -> dict:
+        sample = dict(row)
+        if sample['remaining_grams'] == -1:
+            sample['remaining_grams'] = None
+        return sample
+
     def _spool_to_dict(self, row) -> dict:
         d = dict(row)
+        d.pop('external_pending', None)
+        if d['source'] == 'external':
+            for key in ('material_type', 'color_hex', 'spool_weight'):
+                d[key] = d[key] or None
+            d.update(remaining_grams=None, is_low=False)
+            return d
         weight = d.get("spool_weight", 250)
         remain = d.get("remain_percent", 0)
         offset = d.get("weight_offset", 0) or 0

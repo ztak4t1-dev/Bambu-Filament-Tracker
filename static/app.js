@@ -78,6 +78,32 @@ function spoolName(spool) {
     return `${spool.material_type || 'Unknown'}`;
 }
 
+function colorLabel(hex) {
+    if (typeof hex !== 'string' || !/^(?:[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) return 'Color not reported';
+    const code = hex.toUpperCase();
+    return '#' + (code.length === 8 && code.endsWith('FF') ? code.slice(0, 6) : code);
+}
+
+function spoolInUse(spool) {
+    if (!spool.is_active) return false;
+    if (spool.source === 'external') return trayNow === X1C_EXTERNAL_TRAY;
+    return (spool.last_ams_unit || 0) * 4 + (spool.last_tray_slot || 0) === trayNow;
+}
+
+function spoolStatus(spool) {
+    if (!spool.is_active) return 'Stored';
+    return spool.source === 'external' ? 'On external holder' : 'In AMS';
+}
+
+function iconFill(spool) {
+    if (spool.source === 'external') return spool.remain_percent ?? 100;
+    return spool.is_rfid === 0 ? 100 : spool.remain_percent;
+}
+
+function externalRemaining(spool) {
+    return spool.remain_percent == null ? 'Weight unknown' : `${spool.remain_percent}% (manual) · Weight unknown`;
+}
+
 function createSpoolIcon(colorHex, remainPercent, size) {
     const color = hexToRgba(colorHex || 'CCCCCCFF');
     const pct = Math.max(0, Math.min(100, remainPercent || 0));
@@ -94,18 +120,23 @@ function createSpoolIcon(colorHex, remainPercent, size) {
 
 function sortSpools(spools, sortKey) {
     const sorted = [...spools];
+    function compareAmount(a, b, field, direction) {
+        if (a[field] == null) return b[field] == null ? 0 : 1;
+        if (b[field] == null) return -1;
+        return (a[field] - b[field]) * direction;
+    }
     switch (sortKey) {
         case 'weight_asc':
-            sorted.sort((a, b) => a.remaining_grams - b.remaining_grams);
+            sorted.sort((a, b) => compareAmount(a, b, 'remaining_grams', 1));
             break;
         case 'weight_desc':
-            sorted.sort((a, b) => b.remaining_grams - a.remaining_grams);
+            sorted.sort((a, b) => compareAmount(a, b, 'remaining_grams', -1));
             break;
         case 'percent_asc':
-            sorted.sort((a, b) => a.remain_percent - b.remain_percent);
+            sorted.sort((a, b) => compareAmount(a, b, 'remain_percent', 1));
             break;
         case 'percent_desc':
-            sorted.sort((a, b) => b.remain_percent - a.remain_percent);
+            sorted.sort((a, b) => compareAmount(a, b, 'remain_percent', -1));
             break;
         case 'material':
             sorted.sort((a, b) => (a.material_type || '').localeCompare(b.material_type || ''));
@@ -115,11 +146,7 @@ function sortSpools(spools, sortKey) {
             break;
         case 'last_seen':
         default:
-            sorted.sort((a, b) => {
-                // Active first, then by last_seen descending
-                if (a.is_active !== b.is_active) return b.is_active - a.is_active;
-                return (b.last_seen || '').localeCompare(a.last_seen || '');
-            });
+            sorted.sort((a, b) => (b.last_seen || '').localeCompare(a.last_seen || ''));
             break;
     }
     return sorted;
@@ -207,10 +234,8 @@ function renderAMS(spools) {
     const container = document.getElementById('ams-container');
     container.innerHTML = '';
 
-    const active = spools.filter(s => s.is_active);
-
     const units = {};
-    active.forEach(s => {
+    spools.filter(s => s.is_active && s.source !== 'external').forEach(s => {
         const u = s.last_ams_unit || 0;
         if (!units[u]) units[u] = [];
         units[u].push(s);
@@ -222,20 +247,11 @@ function renderAMS(spools) {
     });
 
     Object.keys(units).sort().forEach(unitId => {
-        const unitDiv = document.createElement('div');
-        unitDiv.className = 'ams-unit';
-
         const info = amsInfo[unitId];
         const trayCount = info ? info.tray_count : 4;
         const isHT = trayCount === 1;
 
-        const label = document.createElement('div');
-        label.className = 'ams-unit-label';
-        label.textContent = isHT ? 'AMS-HT' : `AMS ${parseInt(unitId) + 1}`;
-        unitDiv.appendChild(label);
-
-        const row = document.createElement('div');
-        row.className = 'ams-tray-row';
+        const row = addSpoolUnit(container, isHT ? 'AMS-HT' : `AMS ${parseInt(unitId) + 1}`);
         if (isHT) row.classList.add('ams-ht');
 
         const slotMap = {};
@@ -249,11 +265,38 @@ function renderAMS(spools) {
                 row.appendChild(createEmptyCard(slot, Number(unitId) * 4 + slot === trayNow));
             }
         }
-
-        unitDiv.appendChild(row);
-        container.appendChild(unitDiv);
     });
-    container.appendChild(createExternalCard(statusData.external_spool));
+
+    const external = spools.find(s => s.source === 'external' && s.is_active) || statusData.external_spool;
+    const changeButton = document.createElement('button');
+    changeButton.type = 'button';
+    changeButton.className = 'change-spool-btn';
+    changeButton.textContent = 'Change spool';
+    changeButton.onclick = () => openExternalChange(external?.tray_uuid || null);
+    const row = addSpoolUnit(container, 'External spool', changeButton);
+    if (external && (external.tray_uuid || external.material_type || external.color_hex)) {
+        row.appendChild(createActiveCard({ ...external, source: 'external', is_active: true }));
+    } else {
+        row.appendChild(createEmptyCard(null, trayNow === X1C_EXTERNAL_TRAY));
+    }
+}
+
+function addSpoolUnit(container, title, action) {
+    const unit = document.createElement('div');
+    unit.className = 'ams-unit';
+    const heading = document.createElement('div');
+    heading.className = 'ams-unit-heading';
+    const label = document.createElement('h3');
+    label.className = 'ams-unit-label';
+    label.textContent = title;
+    heading.appendChild(label);
+    if (action) heading.appendChild(action);
+    unit.appendChild(heading);
+    const row = document.createElement('div');
+    row.className = 'ams-tray-row';
+    unit.appendChild(row);
+    container.appendChild(unit);
+    return row;
 }
 
 function markInUse(card) {
@@ -264,45 +307,43 @@ function markInUse(card) {
     card.appendChild(tag);
 }
 
-function createExternalCard(spool) {
-    const card = document.createElement('div');
-    card.className = 'external-spool';
-    const material = spool?.material_type || 'Material not reported';
-    const hex = spool?.color_hex;
-    const validColor = typeof hex === 'string' && /^(?:[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex);
-    let color = 'Color not reported';
-    if (validColor) {
-        const code = '#' + hex.toUpperCase();
-        const label = code.length === 9 && code.endsWith('FF') ? code.slice(0, 7) : code;
-        color = `<span class="color-swatch" style="background-color:${code}" aria-hidden="true"></span>${label}`;
-    }
-    card.innerHTML = `<h3 class="ams-unit-label">External spool</h3>
-        <span class="spool-card-material">${escapeHtml(material)}</span>
-        <span class="external-color">${color}</span>`;
-    if (trayNow === X1C_EXTERNAL_TRAY) markInUse(card);
-    return card;
-}
-
 function createActiveCard(spool, slot) {
-    const card = document.createElement('div');
-    const globalTray = (spool.last_ams_unit || 0) * 4 + slot;
+    const external = spool.source === 'external';
+    const card = document.createElement(spool.tray_uuid ? 'button' : 'div');
     card.className = 'spool-card';
-    card.onclick = () => openDetail(spool.tray_uuid);
+    if (spool.tray_uuid) {
+        card.type = 'button';
+        card.onclick = () => openDetail(spool.tray_uuid);
+    } else {
+        card.classList.add('untracked');
+    }
 
-    const badge = document.createElement('div');
-    badge.className = 'slot-badge';
-    badge.textContent = slot + 1;
-    card.appendChild(badge);
+    if (!external) {
+        const badge = document.createElement('div');
+        badge.className = 'slot-badge';
+        badge.textContent = slot + 1;
+        card.appendChild(badge);
+    }
 
     const isNonRfid = spool.is_rfid === 0;
-    card.appendChild(createSpoolIcon(spool.color_hex, isNonRfid ? 100 : spool.remain_percent, 72));
+    card.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
 
     const mat = document.createElement('div');
     mat.className = 'spool-card-material';
-    mat.textContent = spool.material_type || 'Unknown';
+    const material = spool.material_type || 'Material not reported';
+    mat.textContent = (external && spool.custom_name) || material;
     card.appendChild(mat);
 
-    if (isNonRfid) {
+    if (external) {
+        const color = document.createElement('div');
+        color.className = 'external-color';
+        color.textContent = [spool.custom_name && material, colorLabel(spool.color_hex)].filter(Boolean).join(' · ');
+        card.appendChild(color);
+        const weight = document.createElement('div');
+        weight.className = 'spool-card-percent';
+        weight.textContent = externalRemaining(spool);
+        card.appendChild(weight);
+    } else if (isNonRfid) {
         const norfid = document.createElement('div');
         norfid.className = 'norfid-label';
         norfid.textContent = 'Non-RFID';
@@ -335,7 +376,7 @@ function createActiveCard(spool, slot) {
         }
     }
 
-    if (globalTray === trayNow) markInUse(card);
+    if (spoolInUse(spool)) markInUse(card);
 
     return card;
 }
@@ -344,14 +385,16 @@ function createEmptyCard(slot, inUse) {
     const card = document.createElement('div');
     card.className = 'spool-card empty';
 
-    const badge = document.createElement('div');
-    badge.className = 'slot-badge';
-    badge.textContent = slot + 1;
-    card.appendChild(badge);
+    if (slot !== null) {
+        const badge = document.createElement('div');
+        badge.className = 'slot-badge';
+        badge.textContent = slot + 1;
+        card.appendChild(badge);
+    }
 
     const label = document.createElement('div');
     label.className = 'empty-label';
-    label.textContent = inUse ? 'Material not reported' : 'Empty';
+    label.textContent = slot === null ? 'External spool not reported' : inUse ? 'Material not reported' : 'Empty';
     card.appendChild(label);
     if (inUse) markInUse(card);
 
@@ -377,7 +420,8 @@ function renderInventory(spools) {
         card.onclick = () => openDetail(spool.tray_uuid);
 
         const isNonRfid = spool.is_rfid === 0;
-        card.appendChild(createSpoolIcon(spool.color_hex, isNonRfid ? 100 : spool.remain_percent, 52));
+        const external = spool.source === 'external';
+        card.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 52));
 
         const info = document.createElement('div');
         info.className = 'inv-card-info';
@@ -397,17 +441,17 @@ function renderInventory(spools) {
 
         const statusBadge = document.createElement('span');
         statusBadge.className = 'status-badge ' + (spool.is_active ? 'active' : 'stored');
-        statusBadge.textContent = spool.is_active ? 'In AMS' : 'Stored';
+        statusBadge.textContent = external && !spool.is_active ? 'Stored · External spool' : spoolStatus(spool);
         meta.appendChild(statusBadge);
 
-        if (isNonRfid) {
+        if (isNonRfid && !external) {
             const norfidBadge = document.createElement('span');
             norfidBadge.className = 'status-badge norfid';
             norfidBadge.textContent = 'Non-RFID';
             meta.appendChild(norfidBadge);
         }
 
-        if (spool.is_active && (spool.last_ams_unit || 0) * 4 + (spool.last_tray_slot || 0) === trayNow) {
+        if (spoolInUse(spool)) {
             const inUseBadge = document.createElement('span');
             inUseBadge.className = 'in-use-tag';
             inUseBadge.textContent = 'In Use';
@@ -416,16 +460,17 @@ function renderInventory(spools) {
 
         info.appendChild(meta);
 
-        if (!isNonRfid) {
+        if (external || !isNonRfid) {
             const weightLine = document.createElement('div');
             weightLine.className = 'inv-card-weight';
-            weightLine.textContent = `${spool.remaining_grams}g / ${spool.spool_weight}g`;
+            weightLine.textContent = external ? `${colorLabel(spool.color_hex)} · ${externalRemaining(spool)}` : `${spool.remaining_grams}g / ${spool.spool_weight}g`;
             info.appendChild(weightLine);
         }
 
         const timeLine = document.createElement('div');
         timeLine.className = 'inv-card-time';
         timeLine.textContent = 'Last seen: ' + timeAgo(spool.last_seen);
+        timeLine.title = timestampLabel(spool.last_seen);
         info.appendChild(timeLine);
 
         card.appendChild(info);
@@ -517,18 +562,85 @@ async function saveThreshold() {
 
 let chartInstance = null;
 
+function timestampLabel(timestamp) {
+    if (!timestamp) return 'Unknown';
+    const iso = /(?:Z|[+-]\d\d:\d\d)$/i.test(timestamp) ? timestamp : timestamp + 'Z';
+    return new Date(iso).toLocaleString();
+}
+
+function openExternalChange(currentId) {
+    const overlay = document.getElementById('modal-overlay');
+    const modal = document.getElementById('modal-content');
+    modal.innerHTML = `
+        <button type="button" class="modal-close" aria-label="Close">&times;</button>
+        <div class="modal-header"><h3 class="modal-title">Change external spool</h3></div>
+        <form>
+            <div class="editable-field">
+                <label for="external-roll">Roll on the external holder</label>
+                <select id="external-roll"><option value="">New roll</option></select>
+                <span class="field-hint">Choose New roll for a fresh spool, including one of the same material and color.</span>
+            </div>
+            <div class="modal-actions">
+                <button class="save-btn" type="submit">Load this roll</button>
+                <span class="form-message" role="status"></span>
+            </div>
+        </form>`;
+    const select = modal.querySelector('select');
+    const stored = spoolsData.filter(s => s.source === 'external' && !s.is_active);
+    if (stored.length) {
+        const group = document.createElement('optgroup');
+        group.label = 'Previously tracked rolls';
+        for (const spool of sortSpools(stored, 'last_seen')) {
+            const option = document.createElement('option');
+            option.value = spool.tray_uuid;
+            option.textContent = [spool.custom_name, spool.material_type, colorLabel(spool.color_hex),
+                timestampLabel(spool.last_seen), spool.tray_uuid.slice(-6)].filter(Boolean).join(' · ');
+            group.appendChild(option);
+        }
+        select.appendChild(group);
+    }
+    modal.querySelector('.modal-close').onclick = closeModal;
+    const form = modal.querySelector('form');
+    form.onsubmit = async (event) => {
+        event.preventDefault();
+        const button = form.querySelector('button');
+        if (button.disabled) return;
+        button.disabled = true;
+        const payload = { expected_tray_uuid: currentId };
+        if (select.value) payload.tray_uuid = select.value;
+        try {
+            const response = await fetch('/api/external-spool/replace', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+                body: JSON.stringify(payload),
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+            await loadAll();
+            if (overlay.classList.contains('open') && modal.contains(form)) await openDetail(result.tray_uuid);
+        } catch (err) {
+            form.querySelector('.form-message').textContent = err.message;
+        } finally {
+            button.disabled = false;
+        }
+    };
+    overlay.classList.add('open');
+    select.focus();
+}
+
 async function openDetail(trayUuid) {
     const overlay = document.getElementById('modal-overlay');
     overlay.classList.add('open');
 
     const modal = document.getElementById('modal-content');
     modal.innerHTML = '<p class="loading">Loading...</p>';
+    const loading = modal.firstElementChild;
 
     try {
         const spool = await fetchJSON(`/api/spools/${trayUuid}`);
-        renderModal(spool);
+        if (modal.contains(loading)) renderModal(spool);
     } catch (err) {
-        modal.innerHTML = '<p class="loading">Failed to load spool details.</p>';
+        if (modal.contains(loading)) loading.textContent = 'Failed to load spool details.';
     }
 }
 
@@ -542,6 +654,10 @@ function closeModal() {
 
 function renderModal(spool) {
     const modal = document.getElementById('modal-content');
+    const external = spool.source === 'external';
+    const weightTracked = !external && spool.is_rfid !== 0;
+    const location = external ? 'External spool holder' : `AMS ${(spool.last_ams_unit || 0) + 1}, Slot ${(spool.last_tray_slot || 0) + 1}`;
+    const events = external ? (spool.events || []) : [];
 
     modal.innerHTML = `
         <button class="modal-close" id="modal-close-btn">&times;</button>
@@ -549,20 +665,21 @@ function renderModal(spool) {
             <div id="modal-spool-icon"></div>
             <div>
                 <div class="modal-title">${escapeHtml(spoolName(spool))}</div>
-                <div class="modal-subtitle">${escapeHtml(spool.material_type || '')} &middot; #${escapeHtml((spool.color_hex || '').substring(0, 6))}${spool.is_rfid === 0 ? ' <span class="status-badge norfid">Non-RFID</span>' : ''}</div>
+                <div class="modal-subtitle">${escapeHtml(spool.material_type || 'Material not reported')} &middot; ${colorLabel(spool.color_hex)}${!external && spool.is_rfid === 0 ? ' <span class="status-badge norfid">Non-RFID</span>' : ''}</div>
             </div>
         </div>
 
         <div class="detail-grid">
-            ${spool.is_rfid !== 0 ? `<div class="detail-item">
+            ${external ? '<div class="detail-item"><div class="detail-label">Remaining weight</div><div class="detail-value">Unknown</div></div>' : ''}
+            ${weightTracked ? `<div class="detail-item">
                 <div class="detail-label">Remaining</div>
                 <div class="detail-value">${spool.remaining_grams}g / ${spool.spool_weight}g (${spool.remain_percent}%)${spool.weight_offset ? ' <span class="offset-badge">' + (spool.weight_offset > 0 ? '+' : '') + spool.weight_offset + 'g offset</span>' : ''}</div>
             </div>` : ''}
             <div class="detail-item">
                 <div class="detail-label">Status</div>
-                <div class="detail-value">${spool.is_active ? 'In AMS' : 'Stored'}${spool.is_rfid === 0 ? ' (Non-RFID)' : ''}</div>
+                <div class="detail-value">${spoolStatus(spool)}${spoolInUse(spool) ? ' · In Use' : ''}</div>
             </div>
-            <div class="detail-item">
+            ${!external ? `<div class="detail-item">
                 <div class="detail-label">Nozzle Temp</div>
                 <div class="detail-value">${spool.nozzle_temp_min || '?'} - ${spool.nozzle_temp_max || '?'}&deg;C</div>
             </div>
@@ -573,44 +690,54 @@ function renderModal(spool) {
             <div class="detail-item">
                 <div class="detail-label">Diameter</div>
                 <div class="detail-value">${spool.diameter || 1.75}mm</div>
-            </div>
+            </div>` : ''}
             <div class="detail-item">
                 <div class="detail-label">First Seen</div>
-                <div class="detail-value">${timeAgo(spool.first_seen)}</div>
+                <div class="detail-value" title="${escapeHtml(timestampLabel(spool.first_seen))}">${timeAgo(spool.first_seen)}</div>
             </div>
             <div class="detail-item">
                 <div class="detail-label">Last Seen</div>
-                <div class="detail-value">${timeAgo(spool.last_seen)}</div>
+                <div class="detail-value" title="${escapeHtml(timestampLabel(spool.last_seen))}">${timeAgo(spool.last_seen)}</div>
             </div>
             <div class="detail-item">
-                <div class="detail-label">Location</div>
-                <div class="detail-value">AMS ${(spool.last_ams_unit || 0) + 1}, Slot ${(spool.last_tray_slot || 0) + 1}</div>
+                <div class="detail-label">${spool.is_active ? 'Location' : 'Last location'}</div>
+                <div class="detail-value">${escapeHtml(location)}</div>
             </div>
         </div>
 
         <div class="editable-field">
-            <label>Custom Name</label>
+            <label for="edit-name">Custom Name</label>
             <input type="text" id="edit-name" value="${escapeHtml(spool.custom_name || '')}" placeholder="Give this spool a name...">
         </div>
-        ${spool.is_rfid !== 0 ? `<div class="editable-field">
+        ${external ? `<div class="editable-field">
+            <label for="edit-percent">Remaining filament (%) · Manual estimate</label>
+            <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.remain_percent ?? '')}" placeholder="Unknown">
+        </div>` : ''}
+        ${weightTracked ? `<div class="editable-field">
             <label>Weight Offset (grams)</label>
             <input type="number" id="edit-offset" value="${spool.weight_offset || 0}" placeholder="0" step="1">
             <span class="field-hint">Adjust if the reported weight doesn't match reality. Use negative to reduce, positive to increase.</span>
         </div>` : ''}
         <div class="editable-field">
-            <label>Notes</label>
+            <label for="edit-notes">Notes</label>
             <textarea id="edit-notes" placeholder="Add notes...">${escapeHtml(spool.notes || '')}</textarea>
         </div>
         <div class="modal-actions">
             <button class="save-btn" id="modal-save-btn">Save Changes</button>
             <button class="delete-btn" id="modal-delete-btn">Delete Spool</button>
+            <span class="form-message" id="spool-edit-message" role="status"></span>
         </div>
 
-        <div class="chart-section">
-            <h3>Usage History</h3>
-            ${spool.is_rfid === 0 ? '<p class="no-usage-note">Usage tracking is not available for non-RFID spools. Remaining percentage is an estimate based on AMS rotation tracking.</p>' : ''}
+        ${external ? `<div class="chart-section">
+            <h3>Mount history</h3>
+            ${events.length ? `<ul class="mount-events">${events.map(event => `<li><span>${event.event_type === 'mounted' ? 'Mounted' : 'Removed'}</span> <time>${escapeHtml(timestampLabel(event.timestamp))}</time></li>`).join('')}</ul>`
+                : '<p class="no-usage-note">No mounts recorded yet.</p>'}
+        </div>` : ''}
+        ${!external || spool.history?.length ? `<div class="chart-section">
+            <h3>${external ? 'Manual estimate history' : 'Usage History'}</h3>
+            ${!external && spool.is_rfid === 0 ? '<p class="no-usage-note">Usage tracking is not available for non-RFID spools. Remaining percentage is an estimate based on AMS rotation tracking.</p>' : ''}
             <div class="chart-container"><canvas id="usage-chart"></canvas></div>
-        </div>
+        </div>` : ''}
     `;
 
     // Attach event listeners (inline onclick is blocked by CSP)
@@ -619,7 +746,7 @@ function renderModal(spool) {
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
     const iconContainer = document.getElementById('modal-spool-icon');
-    iconContainer.appendChild(createSpoolIcon(spool.color_hex, spool.remain_percent, 72));
+    iconContainer.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
 
     if (spool.history && spool.history.length > 0) {
         drawChart(spool.history, spool.color_hex);
@@ -628,12 +755,14 @@ function renderModal(spool) {
 
 async function deleteSpool(trayUuid) {
     if (!confirm('Are you sure you want to delete this spool? This will remove all its history.')) return;
+    const message = document.getElementById('spool-edit-message');
     try {
-        await fetch(`/api/spools/${trayUuid}`, { method: 'DELETE', headers: { 'X-API-Key': API_KEY } });
+        const res = await fetch(`/api/spools/${trayUuid}`, { method: 'DELETE', headers: { 'X-API-Key': API_KEY } });
+        if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
         closeModal();
         loadAll();
     } catch (err) {
-        console.error('Failed to delete:', err);
+        message.textContent = err.message;
     }
 }
 
@@ -641,20 +770,45 @@ async function saveSpool(trayUuid) {
     const customName = document.getElementById('edit-name').value;
     const notes = document.getElementById('edit-notes').value;
     const offsetEl = document.getElementById('edit-offset');
+    const percentEl = document.getElementById('edit-percent');
+    const message = document.getElementById('spool-edit-message');
+    const saveButton = document.getElementById('modal-save-btn');
     const payload = { custom_name: customName, notes: notes };
+    if (percentEl) {
+        if (!percentEl.reportValidity()) return;
+        payload.remain_percent = percentEl.value === '' ? null : Number(percentEl.value);
+    }
     if (offsetEl) {
         payload.weight_offset = parseInt(offsetEl.value) || 0;
     }
 
+    saveButton.disabled = true;
+    message.textContent = '';
     try {
-        await fetch(`/api/spools/${trayUuid}`, {
+        const res = await fetch(`/api/spools/${trayUuid}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
             body: JSON.stringify(payload),
         });
-        loadAll();
+        if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+        message.textContent = 'Saved';
+        await loadAll();
+        if (externalDetailOpen()) {
+            const updated = await fetchJSON(`/api/spools/${trayUuid}`);
+            if (externalDetailOpen()) {
+                renderModal(updated);
+                document.getElementById('spool-edit-message').textContent = 'Saved';
+            }
+        }
     } catch (err) {
-        console.error('Failed to save:', err);
+        message.textContent = err.message;
+    } finally {
+        saveButton.disabled = false;
+    }
+
+    function externalDetailOpen() {
+        return percentEl && document.getElementById('modal-overlay').classList.contains('open')
+            && document.getElementById('modal-save-btn') === saveButton;
     }
 }
 

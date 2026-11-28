@@ -191,32 +191,33 @@ body {
     margin-bottom: 20px;
 }
 
+.ams-unit-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
 .ams-unit-label {
     font-size: 0.85rem;
     font-weight: 600;
     color: var(--text-secondary);
-    margin-bottom: 10px;
 }
 
-.external-spool {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px 16px;
-    background: var(--card-bg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
+.change-spool-btn {
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
 }
 
-.external-spool .ams-unit-label {
-    margin-bottom: 0;
+.change-spool-btn:hover {
+    text-decoration: underline;
 }
 
 .external-color {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
     color: var(--text-secondary);
     font-size: 0.85rem;
 }
@@ -243,6 +244,9 @@ body {
 
 /* ---- Spool Card (Active) ---- */
 .spool-card {
+    color: inherit;
+    font: inherit;
+    text-align: center;
     background: var(--card-bg);
     border-radius: var(--radius);
     padding: 16px;
@@ -261,7 +265,10 @@ body {
     transform: translateY(-2px);
 }
 
-.external-spool.printing,
+.spool-card.untracked {
+    cursor: default;
+}
+
 .spool-card.printing {
     border-color: var(--accent);
     box-shadow: 0 0 10px rgba(0, 174, 66, 0.3);
@@ -807,6 +814,7 @@ body {
 }
 
 .editable-field input,
+.editable-field select,
 .editable-field textarea {
     width: 100%;
     background: var(--input-bg);
@@ -821,6 +829,7 @@ body {
 }
 
 .editable-field input:focus,
+.editable-field select:focus,
 .editable-field textarea:focus {
     border-color: var(--accent);
 }
@@ -845,8 +854,29 @@ body {
 
 .modal-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 10px;
     align-items: center;
+}
+
+.form-message,
+.mount-events time {
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+}
+
+.mount-events {
+    list-style: none;
+    max-height: 12rem;
+    overflow-y: auto;
+}
+
+.mount-events li {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
 }
 
 .save-btn {

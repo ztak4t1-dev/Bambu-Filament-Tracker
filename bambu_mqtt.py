@@ -170,26 +170,28 @@ class PrinterState:
 
         if tray is None or tray == {}:
             self.external_spool = None
-            return
+            return {'material_type': None, 'color_hex': None}
         if not isinstance(tray, dict):
             return
 
         # Missing fields in a delta retain their previous values. An explicit
         # empty value or a full snapshot replaces the corresponding metadata.
-        previous = self.external_spool or {}
+        changes = {}
         if str(report.get('msg')) == '0':
-            previous = {}
-        material = previous.get('material_type')
-        color = previous.get('color_hex')
+            changes = {'material_type': None, 'color_hex': None}
         if 'tray_type' in tray:
             value = tray['tray_type']
-            material = (value.strip() or None) if isinstance(value, str) else None
+            changes['material_type'] = (value.strip() or None) if isinstance(value, str) else None
         if 'tray_color' in tray:
             value = tray['tray_color']
             color = None
             if isinstance(value, str) and re.fullmatch(r'[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', value):
                 color = value.upper() if len(value) == 8 else value.upper() + 'FF'
-        self.external_spool = {'material_type': material, 'color_hex': color} if material or color else None
+            changes['color_hex'] = color
+        previous = self.external_spool or {'material_type': None, 'color_hex': None}
+        merged = {**previous, **changes}
+        self.external_spool = merged if any(merged.values()) else None
+        return changes
 
 
 class BambuMQTTClient:
@@ -213,6 +215,7 @@ class BambuMQTTClient:
         # Callback lists
         self._on_print_update_cbs: List[Callable] = []
         self._on_ams_data_cbs: List[Callable] = []
+        self._on_external_spool_cbs: List[Callable] = []
         self._on_connect_cbs: List[Callable] = []
         self._on_disconnect_cbs: List[Callable] = []
 
@@ -225,6 +228,10 @@ class BambuMQTTClient:
     def on_ams_data(self, callback: Callable):
         """Register callback: called with (ams_payload_dict) when AMS data arrives."""
         self._on_ams_data_cbs.append(callback)
+
+    def on_external_spool(self, callback: Callable):
+        """Receive external-holder field changes and the reported feed selection."""
+        self._on_external_spool_cbs.append(callback)
 
     def on_connect(self, callback: Callable):
         """Register callback: called with no args when MQTT connects successfully."""
@@ -286,7 +293,7 @@ class BambuMQTTClient:
 
             if "print" in payload:
                 print_data = payload["print"]
-                self.state.update_external_spool(print_data)
+                external_changes = self.state.update_external_spool(print_data)
                 updated = self._parse_print_data(print_data)
 
                 # Fire AMS callbacks
@@ -296,6 +303,14 @@ class BambuMQTTClient:
                             cb(print_data["ams"])
                         except Exception as e:
                             logger.error(f"AMS callback error: {e}")
+
+                tray_now = (print_data.get('ams') or {}).get('tray_now')
+                if external_changes is not None or str(tray_now) == '254':
+                    for cb in self._on_external_spool_cbs:
+                        try:
+                            cb(external_changes, tray_now)
+                        except Exception:
+                            logger.exception("External spool callback error")
 
                 # Fire print update callbacks
                 if updated:
