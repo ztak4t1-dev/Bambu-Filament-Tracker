@@ -595,6 +595,10 @@ class FilamentTracker:
             if not hmac.compare_digest(provided, tracker.api_key):
                 return jsonify({"error": "Invalid or missing API key"}), 403
 
+        @app.route('/favicon.ico')
+        def favicon():
+            return app.send_static_file('favicon.ico')
+
         @app.route('/')
         def index():
             return render_template('index.html', test_mode=tracker.test_mode,

@@ -68,18 +68,8 @@ body {
 .header-title .spool-logo {
     width: 32px;
     height: 32px;
-    border-radius: 50%;
-    background: conic-gradient(var(--accent) 0% 75%, #333 75% 100%);
-    position: relative;
+    background: url("spool-ring.svg") center / contain no-repeat;
     flex-shrink: 0;
-}
-
-.header-title .spool-logo::after {
-    content: '';
-    position: absolute;
-    inset: 30%;
-    border-radius: 50%;
-    background: var(--card-bg);
 }
 
 .header-status {
