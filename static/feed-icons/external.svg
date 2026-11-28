@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32">
+  <path d="m25 15 9 12h6m-16 0h10" fill="none" stroke="#b6cbd7" stroke-width="3"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(0 1)">
+    <circle cx="21" cy="14" r="11.5" fill="#a5becd" stroke="#d8e5ed" stroke-width="2"/>
+    <g fill="#253749">
+      <ellipse id="opening" cx="21" cy="7.4" rx="2.6" ry="2.1"/>
+      <use href="#opening" transform="rotate(72 21 14)"/>
+      <use href="#opening" transform="rotate(144 21 14)"/>
+      <use href="#opening" transform="rotate(216 21 14)"/>
+      <use href="#opening" transform="rotate(288 21 14)"/>
+      <circle cx="21" cy="14" r="1.8"/>
+    </g>
+  </g>
+</svg>

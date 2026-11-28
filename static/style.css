@@ -183,7 +183,7 @@ body {
 
 .ams-unit-heading {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 12px;
     margin-bottom: 10px;
 }
@@ -192,6 +192,64 @@ body {
     font-size: 0.85rem;
     font-weight: 600;
     color: var(--text-secondary);
+}
+
+.ams-unit-heading .ams-unit-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.feed-icon {
+    width: 36px;
+    height: 24px;
+    object-fit: contain;
+}
+
+.brand-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    max-width: 100%;
+    border: 1px solid #65717a;
+    border-radius: 5px;
+    padding: 2px 7px;
+    background: #273139;
+    color: #f7fafc;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    vertical-align: middle;
+}
+
+.brand-logo {
+    background: #fff;
+    color: #161a1b;
+    border-color: #fff;
+}
+
+.brand-logo img {
+    display: block;
+    max-width: min(96px, 100%);
+    height: 18px;
+    object-fit: contain;
+}
+
+.brand-badge[data-vendor="overture"] {
+    border-inline-start: 4px solid #f6bd68;
+    background: #3b3024;
+}
+
+.brand-badge[data-vendor="sunlu"] {
+    border-inline-start: 4px solid #c8adff;
+    background: #343043;
+}
+
+.brand-badge[data-vendor="esun"] {
+    border-inline-start: 4px solid #71d3e8;
+    background: #233a40;
 }
 
 .change-spool-btn {
@@ -431,6 +489,21 @@ body {
 /* ---- Inventory Section ---- */
 .inventory-section {
     min-width: 0;
+}
+
+.asset-credits {
+    margin-top: 1.5rem;
+    font-size: 0.78rem;
+}
+
+.asset-credits a {
+    color: var(--text-secondary);
+    text-underline-offset: 3px;
+}
+
+.asset-credits a:hover,
+.asset-credits a:focus-visible {
+    color: var(--text-primary);
 }
 
 .inventory-header {

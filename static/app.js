@@ -5,6 +5,10 @@
 const POLL_INTERVAL = 5000; // 5 seconds
 const X1C_EXTERNAL_TRAY = 254;
 const API_KEY = document.querySelector('meta[name="api-key"]')?.content || '';
+const BRAND_LOGOS = new Map([
+    ['bambu lab', { file: 'bambu-lab.svg', symbol: true }],
+    ['polymaker', { file: 'polymaker.png' }],
+]);
 
 let spoolsData = [];
 let statusData = {};
@@ -83,10 +87,10 @@ function spoolName(spool) {
         spool.filament_profile_id || spool.material_type || 'Unknown';
 }
 
-function presetSummary(spool, includeMaterial) {
+function presetSummary(spool, includeMaterial, includeVendor = false) {
     const seen = new Set([spoolName(spool).toLowerCase()]);
     const fields = [spool.filament_name, spool.filament_profile_name || spool.filament_profile_id,
-        spool.filament_profile_vendor, includeMaterial && spool.material_type];
+        includeVendor && manufacturer(spool.filament_profile_vendor), includeMaterial && spool.material_type];
     return fields.filter(value => {
         if (!value || seen.has(value.toLowerCase())) return false;
         seen.add(value.toLowerCase());
@@ -94,13 +98,20 @@ function presetSummary(spool, includeMaterial) {
     });
 }
 
-function kValue(spool) {
-    if (Number.isFinite(spool.pressure_advance_k)) return spool.pressure_advance_k.toFixed(3);
-    if (Number.isFinite(spool.calibration_profile_k)) return `${spool.calibration_profile_k.toFixed(3)} (printer profile)`;
-    if (spool.calibration_index === -1 && Number.isFinite(spool.studio_default_k)) {
-        return `${spool.studio_default_k.toFixed(3)} (Studio default)`;
-    }
-    return null;
+function manufacturer(vendor) {
+    if (typeof vendor !== 'string') return '';
+    const name = vendor.trim();
+    return /^(generic|unknown|not reported|n\/a)$/i.test(name) ? '' : name;
+}
+
+function brandBadge(vendor) {
+    const name = manufacturer(vendor);
+    if (!name) return '';
+    const text = escapeHtml(name);
+    const logo = BRAND_LOGOS.get(name.toLowerCase());
+    if (!logo) return `<span class="brand-badge" data-vendor="${escapeHtml(name.toLowerCase())}">${text}</span>`;
+    const image = `<img src="/static/brands/${logo.file}" alt="${logo.symbol ? '' : text}">`;
+    return `<span class="brand-badge brand-logo">${image}${logo.symbol ? text : ''}</span>`;
 }
 
 function mismatchedExternal(spool) {
@@ -286,10 +297,9 @@ function externalOnHolder(spools) {
 }
 
 function mergePrinterSettings(spool, live) {
-    const result = { ...spool, calibration_profile_name: live.calibration_profile_name ?? null,
-        calibration_profile_k: live.calibration_profile_k ?? null };
+    const result = { ...spool, calibration_profile_name: live.calibration_profile_name ?? null };
     for (const key of ['material_type', 'color_hex', 'filament_name', 'sub_brand', 'filament_profile_id',
-        'filament_profile_name', 'filament_profile_vendor', 'pressure_advance_k', 'calibration_index', 'studio_default_k',
+        'filament_profile_name', 'filament_profile_vendor', 'calibration_index',
         'nozzle_temp_min', 'nozzle_temp_max', 'bed_temp', 'diameter', 'drying_temp', 'drying_time']) {
         if (Object.hasOwn(live, key)) result[key] = live[key];
     }
@@ -323,7 +333,7 @@ function renderAMS(spools) {
         const trayCount = info ? info.tray_count : 4;
         const isHT = trayCount === 1;
 
-        const row = addSpoolUnit(container, isHT ? 'AMS-HT' : `AMS ${parseInt(unitId) + 1}`);
+        const row = addSpoolUnit(container, isHT ? 'AMS-HT' : `AMS ${parseInt(unitId) + 1}`, isHT ? 'ams-ht' : 'ams');
         if (isHT) row.classList.add('ams-ht');
 
         const slotMap = {};
@@ -345,16 +355,16 @@ function renderAMS(spools) {
     changeButton.className = 'change-spool-btn';
     changeButton.textContent = 'Change spool';
     changeButton.onclick = () => openExternalChange(statusData.external_spool?.inventory_tray_uuid || external?.tray_uuid || null);
-    const row = addSpoolUnit(container, 'External spool', changeButton);
+    const row = addSpoolUnit(container, 'External spool', 'external', changeButton);
     if (external && (external.tray_uuid || external.material_type || external.color_hex || external.filament_name ||
-        external.filament_profile_id || kValue(external) !== null || external.calibration_index != null)) {
+        external.filament_profile_id || external.calibration_profile_name || external.calibration_index != null)) {
         row.appendChild(createActiveCard({ ...external, source: 'external', is_active: true }));
     } else {
         row.appendChild(createEmptyCard(null, trayNow === X1C_EXTERNAL_TRAY));
     }
 }
 
-function addSpoolUnit(container, title, action) {
+function addSpoolUnit(container, title, icon, action) {
     const unit = document.createElement('div');
     unit.className = 'ams-unit';
     const heading = document.createElement('div');
@@ -362,6 +372,11 @@ function addSpoolUnit(container, title, action) {
     const label = document.createElement('h3');
     label.className = 'ams-unit-label';
     label.textContent = title;
+    const image = document.createElement('img');
+    image.className = 'feed-icon';
+    image.src = `/static/feed-icons/${icon}.svg`;
+    image.alt = '';
+    label.prepend(image);
     heading.appendChild(label);
     if (action) heading.appendChild(action);
     unit.appendChild(heading);
@@ -406,11 +421,11 @@ function createActiveCard(spool, slot) {
     mat.className = 'spool-card-material';
     mat.textContent = spoolName(spool);
     card.appendChild(mat);
+    card.insertAdjacentHTML('beforeend', brandBadge(spool.filament_profile_vendor));
 
     const color = document.createElement('div');
     color.className = 'spool-card-color';
-    const k = kValue(spool);
-    color.textContent = [...presetSummary(spool, true), colorLabel(spool.color_hex), k && `K ${k}`].filter(Boolean).join(' · ');
+    color.textContent = [...presetSummary(spool, true), colorLabel(spool.color_hex)].join(' · ');
     card.appendChild(color);
     if (isNonRfid && !external) {
         const norfid = document.createElement('div');
@@ -498,8 +513,7 @@ function renderInventory(spools) {
         name.className = 'inv-card-name';
         name.textContent = spoolName(spool);
         info.appendChild(name);
-        const k = kValue(spool);
-        const settings = [...presetSummary(spool, false), k && `K ${k}`].filter(Boolean);
+        const settings = presetSummary(spool, false);
         if (settings.length) {
             const profile = document.createElement('div');
             profile.className = 'spool-card-color';
@@ -511,11 +525,15 @@ function renderInventory(spools) {
             const liveLabel = document.createElement('div');
             liveLabel.className = 'spool-card-color';
             liveLabel.textContent = ['Printer now', spoolName(current), ...presetSummary(current, true), colorLabel(current.color_hex)].join(' · ');
+            if (manufacturer(current.filament_profile_vendor)) {
+                liveLabel.insertAdjacentHTML('beforeend', ' ' + brandBadge(current.filament_profile_vendor));
+            }
             info.appendChild(liveLabel);
         }
 
         const meta = document.createElement('div');
         meta.className = 'inv-card-meta';
+        meta.insertAdjacentHTML('beforeend', brandBadge(spool.filament_profile_vendor));
 
         const matBadge = document.createElement('span');
         matBadge.className = 'material-badge ' + materialBadgeClass(spool.material_type);
@@ -671,7 +689,7 @@ function openExternalChange(currentId) {
         for (const spool of sortSpools(stored, 'last_seen')) {
             const option = document.createElement('option');
             option.value = spool.tray_uuid;
-            option.textContent = [spoolName(spool), ...presetSummary(spool, true), colorLabel(spool.color_hex),
+            option.textContent = [spoolName(spool), ...presetSummary(spool, true, true), colorLabel(spool.color_hex),
                 timestampLabel(spool.last_seen), spool.tray_uuid.slice(-6)].filter(Boolean).join(' · ');
             group.appendChild(option);
         }
@@ -769,8 +787,7 @@ function profileDetails(spool) {
     return [
         ['Printer preset', spool.filament_profile_name || spool.filament_name || spool.filament_profile_id || 'Not reported'],
         ['Preset ID', spool.filament_profile_id || 'Not reported'],
-        ['Manufacturer', spool.filament_profile_vendor || 'Not reported'],
-        ['Flow dynamics K', kValue(spool) ?? 'Not reported'],
+        ['Manufacturer', manufacturer(spool.filament_profile_vendor)],
         ['Flow dynamics calibration', spool.calibration_profile_name || calibrationLabel],
         ['Filament name', spool.filament_name || 'Not reported'],
         ['Sub-brand', spool.sub_brand || 'Not reported'],
@@ -779,7 +796,7 @@ function profileDetails(spool) {
 
 function detailGrid(details) {
     return `<div class="detail-grid">${details.map(([label, value]) =>
-        `<div class="detail-item"><div class="detail-label">${escapeHtml(label)}</div><div class="detail-value">${escapeHtml(value)}</div></div>`
+        `<div class="detail-item"><div class="detail-label">${escapeHtml(label)}</div><div class="detail-value">${label === 'Manufacturer' ? brandBadge(value) || 'Not reported' : escapeHtml(value)}</div></div>`
     ).join('')}</div>`;
 }
 
