@@ -108,6 +108,52 @@ class ExternalInventoryTest(unittest.TestCase):
         self.report(vt_tray={'tray_type': 'ASA', 'tray_color': '010101FF'})
         self.assertEqual(2, len(self.inventory()))
 
+    def test_external_weight_offset_and_usage_samples(self):
+        self.report(gcode_state='RUNNING', subtask_name='tray fixture', ams={'tray_now': '254'},
+                    vt_tray={'tray_type': 'ABS', 'remain': 0, 'tray_weight': '0',
+                             'tray_diameter': '1.75', 'nozzle_temp_min': '240', 'bed_temp': '0'})
+        route = '/api/spools/' + self.holder()['tray_uuid']
+        get = lambda: self.api.get(route).get_json()
+        edit = lambda data: self.api.patch(route, headers=self.headers, json=data)
+        self.assertEqual((None, None, [], 1.75, 240, None),
+                         tuple(get()[k] for k in ('remain_percent', 'remaining_grams', 'history', 'diameter', 'nozzle_temp_min', 'bed_temp')))
+        self.report(vt_tray={'remain': 0})
+        self.assertEqual([], get()['history'])
+        edit({'remain_percent': 64})
+        edit({'spool_weight': 500})
+        edit({'weight_offset': -20})
+        edit({'custom_name': 'no duplicate', 'weight_offset': -20, 'remain_percent': 64})
+        self.assertEqual([(64, None), (64, 320), (60, 300)],
+                         [(h['remain_percent'], h['remaining_grams']) for h in get()['history']])
+        self.assertTrue(all(h['job_name'] == 'tray fixture' for h in get()['history']))
+        self.report(vt_tray={'tray_weight': '600', 'remain': '55', 'nozzle_temp_min': '245'})
+        self.start_tracker()
+        level = get()
+        self.assertEqual((3, 55, 64, 245), (len(level['history']), level['reported_remain_percent'],
+                                            level['raw_remain_percent'], level['nozzle_temp_min']))
+        edit({'spool_weight': None, 'remain_percent': None, 'weight_offset': 0})
+        self.assertEqual((55, 330), (get()['remain_percent'], get()['remaining_grams']))
+        self.report(vt_tray={'remain': 0})
+        self.assertEqual((0, 0), (get()['remain_percent'], get()['remaining_grams']))
+        alert = self.api.get('/api/alerts').get_json()[0]
+        self.assertEqual(('external', None, None, 0), (alert['source'], alert['ams_unit'], alert['tray_slot'], alert['remaining_grams']))
+        self.api.delete('/api/alerts/' + alert['tray_uuid'], headers=self.headers)
+        self.assertEqual([], self.api.get('/api/alerts').get_json())
+
+    def test_ams_non_rfid_reports_and_overrides(self):
+        def send(tray):
+            self.report(ams={'tray_now': '0', 'ams': [{'id': '0', 'tray': [dict(tray, id='0')]}]})
+        send({'tray_type': 'PLA', 'tray_color': 'AB1234FF', 'remain': -1})
+        route = '/api/spools/' + self.inventory()[0]['tray_uuid']
+        self.assertIsNone(self.inventory()[0]['remaining_grams'])
+        self.api.patch(route, headers=self.headers, json={'spool_weight': 1000, 'remain_percent': 10})
+        send({'tray_weight': '500', 'remain': 50})
+        level = self.inventory()[0]
+        self.assertEqual((500, 50, 100), (level['reported_spool_weight'], level['reported_remain_percent'], level['remaining_grams']))
+        self.assertEqual(1, len(self.api.get(route + '/history').get_json()))
+        self.api.patch(route, headers=self.headers, json={'spool_weight': None, 'remain_percent': None})
+        self.assertEqual(250, self.inventory()[0]['remaining_grams'])
+
 
 if __name__ == '__main__':
     unittest.main()

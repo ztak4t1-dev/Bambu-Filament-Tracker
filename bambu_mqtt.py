@@ -20,6 +20,7 @@ import ssl
 import time
 import logging
 import re
+import math
 from datetime import datetime
 from typing import Optional, Callable, List
 
@@ -133,6 +134,38 @@ STAGE_CATEGORIES = {
 }
 
 
+def tray_profile(tray, has_rfid=False):
+    """Decode fields actually supplied by the printer, including its unknown sentinels."""
+    fields = {}
+    for key, column in [('tray_type', 'material_type'), ('tray_sub_brands', 'sub_brand'),
+                        ('tray_id_name', 'filament_name')]:
+        if key in tray and isinstance(tray[key], str):
+            fields[column] = tray[key].strip() or None
+    if 'tray_color' in tray:
+        color = tray['tray_color']
+        fields['color_hex'] = None
+        if isinstance(color, str) and re.fullmatch(r'[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', color):
+            fields['color_hex'] = color.upper() if len(color) == 8 else color.upper() + 'FF'
+    for key, column in [('tray_weight', 'spool_weight'), ('remain', 'remain_percent'), ('tray_diameter', 'diameter'),
+                        ('nozzle_temp_min', 'nozzle_temp_min'), ('nozzle_temp_max', 'nozzle_temp_max'),
+                        ('bed_temp', 'bed_temp'), ('drying_temp', 'drying_temp'), ('drying_time', 'drying_time')]:
+        if key not in tray:
+            continue
+        try:
+            value = float(str(tray[key])) if key == 'tray_diameter' else int(str(tray[key]))
+        except (TypeError, ValueError, OverflowError):
+            value = -1
+        if key == 'remain':
+            # Untagged virtual holders commonly send 0/0 throughout a print.
+            valid = 0 <= value <= 100 and (value > 0 or has_rfid or fields.get('spool_weight'))
+            if value == 0 and not has_rfid and 'tray_weight' not in tray:
+                fields['zero_without_weight'] = True
+        else:
+            valid = math.isfinite(value) and 0 < value <= 2**31 - 1
+        fields[column] = value if valid else None
+    return fields
+
+
 class PrinterState:
     """Tracks current printer state from MQTT messages."""
     def __init__(self):
@@ -176,20 +209,10 @@ class PrinterState:
 
         # Missing fields in a delta retain their previous values. An explicit
         # empty value or a full snapshot replaces the corresponding metadata.
-        changes = {}
-        if str(report.get('msg')) == '0':
-            changes = {'material_type': None, 'color_hex': None}
-        if 'tray_type' in tray:
-            value = tray['tray_type']
-            changes['material_type'] = (value.strip() or None) if isinstance(value, str) else None
-        if 'tray_color' in tray:
-            value = tray['tray_color']
-            color = None
-            if isinstance(value, str) and re.fullmatch(r'[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', value):
-                color = value.upper() if len(value) == 8 else value.upper() + 'FF'
-            changes['color_hex'] = color
+        changes = {'material_type': None, 'color_hex': None} if str(report.get('msg')) == '0' else {}
+        changes.update(tray_profile(tray))
         previous = self.external_spool or {'material_type': None, 'color_hex': None}
-        merged = {**previous, **changes}
+        merged = {key: changes.get(key, previous.get(key)) for key in ('material_type', 'color_hex')}
         self.external_spool = merged if any(merged.values()) else None
         return changes
 
@@ -216,6 +239,7 @@ class BambuMQTTClient:
         self._on_print_update_cbs: List[Callable] = []
         self._on_ams_data_cbs: List[Callable] = []
         self._on_external_spool_cbs: List[Callable] = []
+        self._on_report_cbs: List[Callable] = []
         self._on_connect_cbs: List[Callable] = []
         self._on_disconnect_cbs: List[Callable] = []
 
@@ -232,6 +256,10 @@ class BambuMQTTClient:
     def on_external_spool(self, callback: Callable):
         """Receive external-holder field changes and the reported feed selection."""
         self._on_external_spool_cbs.append(callback)
+
+    def on_report(self, callback: Callable):
+        """Receive each print report after its inventory and printer state updates."""
+        self._on_report_cbs.append(callback)
 
     def on_connect(self, callback: Callable):
         """Register callback: called with no args when MQTT connects successfully."""
@@ -320,6 +348,12 @@ class BambuMQTTClient:
                             cb(print_data)
                         except Exception as e:
                             logger.error(f"Print update callback error: {e}")
+
+                for cb in self._on_report_cbs:
+                    try:
+                        cb(print_data)
+                    except Exception:
+                        logger.exception("Print report callback error")
 
         except json.JSONDecodeError:
             logger.error("Failed to parse MQTT message")

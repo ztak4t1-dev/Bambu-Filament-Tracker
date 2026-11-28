@@ -217,7 +217,7 @@ body {
     text-decoration: underline;
 }
 
-.external-color {
+.spool-card-color {
     color: var(--text-secondary);
     font-size: 0.85rem;
 }
@@ -936,7 +936,79 @@ body {
     background: var(--input-bg);
     border-radius: var(--radius-sm);
     padding: 12px;
-    height: 200px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+}
+
+.chart-container svg {
+    display: block;
+    width: 100%;
+}
+
+.chart-container svg line {
+    stroke: var(--border);
+}
+
+.chart-container svg text {
+    fill: var(--text-secondary);
+    font-size: 11px;
+}
+
+.chart-container svg polyline {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+}
+
+.chart-container svg circle {
+    fill: var(--accent);
+}
+
+.history-scroll {
+    margin-top: 10px;
+    max-height: 20rem;
+    overflow: auto;
+}
+
+.usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.77rem;
+    text-align: left;
+}
+
+.usage-table th,
+.usage-table td {
+    padding: 6px 5px;
+    border-bottom: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+
+.usage-table th {
+    color: var(--text-secondary);
+}
+
+.history-paging:not([hidden]) {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 0.8rem;
+}
+
+.history-paging button {
+    background: var(--input-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    cursor: pointer;
+}
+
+.history-paging button:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
 .no-usage-note {

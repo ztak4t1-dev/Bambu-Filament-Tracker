@@ -48,9 +48,14 @@ function isTransparent(hex) {
     return c.a < 0.9;
 }
 
+function utcDate(timestamp) {
+    const iso = /(?:Z|[+-]\d\d:\d\d)$/i.test(timestamp) ? timestamp : timestamp + 'Z';
+    return new Date(iso);
+}
+
 function timeAgo(isoStr) {
     if (!isoStr) return 'Unknown';
-    const date = new Date(isoStr + 'Z');
+    const date = utcDate(isoStr);
     const now = new Date();
     const seconds = Math.floor((now - date) / 1000);
     if (seconds < 60) return 'Just now';
@@ -96,12 +101,18 @@ function spoolStatus(spool) {
 }
 
 function iconFill(spool) {
-    if (spool.source === 'external') return spool.remain_percent ?? null;
-    return spool.is_rfid === 0 ? 100 : spool.remain_percent;
+    return spool.remain_percent ?? null;
 }
 
-function externalRemaining(spool) {
-    return spool.remain_percent == null ? 'Weight unknown' : `${spool.remain_percent}% (manual) · Weight unknown`;
+function quantity(value, unit, missing = 'Not reported') {
+    return Number.isFinite(value) ? `${value}${unit}` : missing;
+}
+
+function weightSummary(spool) {
+    const grams = quantity(spool.remaining_grams, 'g', 'Weight unknown');
+    const capacity = quantity(spool.spool_weight, 'g', 'Capacity unknown');
+    const percent = quantity(spool.remain_percent, '%', 'Remaining % unknown');
+    return `${grams} / ${capacity} · ${percent}`;
 }
 
 function createSpoolIcon(colorHex, remainPercent, size) {
@@ -336,33 +347,27 @@ function createActiveCard(spool, slot) {
     const mat = document.createElement('div');
     mat.className = 'spool-card-material';
     const material = spool.material_type || 'Material not reported';
-    mat.textContent = (external && spool.custom_name) || material;
+    mat.textContent = spool.custom_name || material;
     card.appendChild(mat);
 
-    if (external) {
-        const color = document.createElement('div');
-        color.className = 'external-color';
-        color.textContent = [spool.custom_name && material, colorLabel(spool.color_hex)].filter(Boolean).join(' · ');
-        card.appendChild(color);
-        const weight = document.createElement('div');
-        weight.className = 'spool-card-percent';
-        weight.textContent = externalRemaining(spool);
-        card.appendChild(weight);
-    } else if (isNonRfid) {
+    const color = document.createElement('div');
+    color.className = 'spool-card-color';
+    color.textContent = [spool.custom_name && material, colorLabel(spool.color_hex)].filter(Boolean).join(' · ');
+    card.appendChild(color);
+    if (isNonRfid && !external) {
         const norfid = document.createElement('div');
         norfid.className = 'norfid-label';
         norfid.textContent = 'Non-RFID';
         card.appendChild(norfid);
-    } else {
-        const weight = document.createElement('div');
-        weight.className = 'spool-card-weight' + (spool.is_low ? ' low' : '');
-        weight.textContent = spool.remaining_grams + 'g';
-        card.appendChild(weight);
-
-        const pct = document.createElement('div');
-        pct.className = 'spool-card-percent';
-        pct.textContent = spool.remain_percent + '%';
-
+    }
+    const weight = document.createElement('div');
+    weight.className = 'spool-card-weight' + (spool.is_low ? ' low' : '');
+    weight.textContent = quantity(spool.remaining_grams, 'g', 'Weight unknown');
+    card.appendChild(weight);
+    const pct = document.createElement('div');
+    pct.className = 'spool-card-percent';
+    pct.textContent = quantity(spool.remain_percent, '%', 'Remaining % unknown');
+    if (spool.remain_percent != null) {
         const bar = document.createElement('div');
         bar.className = 'progress-bar';
         const fill = document.createElement('div');
@@ -371,14 +376,13 @@ function createActiveCard(spool, slot) {
         fill.style.background = hexToRgb(spool.color_hex);
         bar.appendChild(fill);
         pct.appendChild(bar);
-        card.appendChild(pct);
-
-        if (spool.is_low) {
-            const warn = document.createElement('div');
-            warn.className = 'low-indicator';
-            warn.textContent = 'LOW';
-            card.appendChild(warn);
-        }
+    }
+    card.appendChild(pct);
+    if (spool.is_low) {
+        const warn = document.createElement('div');
+        warn.className = 'low-indicator';
+        warn.textContent = 'LOW';
+        card.appendChild(warn);
     }
 
     if (spoolInUse(spool)) markInUse(card);
@@ -466,12 +470,10 @@ function renderInventory(spools) {
 
         info.appendChild(meta);
 
-        if (external || !isNonRfid) {
-            const weightLine = document.createElement('div');
-            weightLine.className = 'inv-card-weight';
-            weightLine.textContent = external ? `${colorLabel(spool.color_hex)} · ${externalRemaining(spool)}` : `${spool.remaining_grams}g / ${spool.spool_weight}g`;
-            info.appendChild(weightLine);
-        }
+        const weightLine = document.createElement('div');
+        weightLine.className = 'inv-card-weight';
+        weightLine.textContent = `${colorLabel(spool.color_hex)} · ${weightSummary(spool)}`;
+        info.appendChild(weightLine);
 
         const timeLine = document.createElement('div');
         timeLine.className = 'inv-card-time';
@@ -519,7 +521,7 @@ function renderAlertsPanel(alerts) {
 
         const location = document.createElement('div');
         location.className = 'alert-card-location';
-        location.textContent = `AMS ${(a.ams_unit || 0) + 1}, Slot ${(a.tray_slot || 0) + 1}`;
+        location.textContent = a.source === 'external' ? 'External spool holder' : `AMS ${(a.ams_unit || 0) + 1}, Slot ${(a.tray_slot || 0) + 1}`;
         content.appendChild(location);
 
         item.appendChild(content);
@@ -566,12 +568,9 @@ async function saveThreshold() {
 
 // ---- Modal / Detail View ----
 
-let chartInstance = null;
-
 function timestampLabel(timestamp) {
     if (!timestamp) return 'Unknown';
-    const iso = /(?:Z|[+-]\d\d:\d\d)$/i.test(timestamp) ? timestamp : timestamp + 'Z';
-    return new Date(iso).toLocaleString();
+    return utcDate(timestamp).toLocaleString();
 }
 
 function openExternalChange(currentId) {
@@ -652,18 +651,39 @@ async function openDetail(trayUuid) {
 
 function closeModal() {
     document.getElementById('modal-overlay').classList.remove('open');
-    if (chartInstance) {
-        chartInstance.destroy();
-        chartInstance = null;
-    }
+}
+
+function positiveQuantity(value, unit) {
+    return value > 0 ? quantity(value, unit) : 'Not reported';
+}
+
+function nozzleRange(spool) {
+    const min = spool.nozzle_temp_min, max = spool.nozzle_temp_max;
+    if (min > 0 && max > 0) return `${min}–${max}°C`;
+    if (min > 0) return `Min ${min}°C`;
+    if (max > 0) return `Max ${max}°C`;
+    return 'Not reported';
 }
 
 function renderModal(spool) {
     const modal = document.getElementById('modal-content');
     const external = spool.source === 'external';
-    const weightTracked = !external && spool.is_rfid !== 0;
     const location = external ? 'External spool holder' : `AMS ${(spool.last_ams_unit || 0) + 1}, Slot ${(spool.last_tray_slot || 0) + 1}`;
     const events = external ? (spool.events || []) : [];
+    const details = [
+        ['Remaining', weightSummary(spool)],
+        ['Status', spoolStatus(spool) + (spoolInUse(spool) ? ' · In Use' : '')],
+        ['Filament name', spool.filament_name || 'Not reported'],
+        ['Sub-brand', spool.sub_brand || 'Not reported'],
+        ['Nozzle Temp', nozzleRange(spool)],
+        ['Bed Temp', positiveQuantity(spool.bed_temp, '°C')],
+        ['Diameter', positiveQuantity(spool.diameter, 'mm')],
+        ['Drying Temp', positiveQuantity(spool.drying_temp, '°C')],
+        ['Drying Time', positiveQuantity(spool.drying_time, 'h')],
+        [spool.is_active ? 'Location' : 'Last location', location],
+        ['First Seen', timestampLabel(spool.first_seen)],
+        ['Last Seen', timestampLabel(spool.last_seen)],
+    ];
 
     modal.innerHTML = `
         <button class="modal-close" id="modal-close-btn">&times;</button>
@@ -676,54 +696,28 @@ function renderModal(spool) {
         </div>
 
         <div class="detail-grid">
-            ${external ? '<div class="detail-item"><div class="detail-label">Remaining weight</div><div class="detail-value">Unknown</div></div>' : ''}
-            ${weightTracked ? `<div class="detail-item">
-                <div class="detail-label">Remaining</div>
-                <div class="detail-value">${spool.remaining_grams}g / ${spool.spool_weight}g (${spool.remain_percent}%)${spool.weight_offset ? ' <span class="offset-badge">' + (spool.weight_offset > 0 ? '+' : '') + spool.weight_offset + 'g offset</span>' : ''}</div>
-            </div>` : ''}
-            <div class="detail-item">
-                <div class="detail-label">Status</div>
-                <div class="detail-value">${spoolStatus(spool)}${spoolInUse(spool) ? ' · In Use' : ''}</div>
-            </div>
-            ${!external ? `<div class="detail-item">
-                <div class="detail-label">Nozzle Temp</div>
-                <div class="detail-value">${spool.nozzle_temp_min || '?'} - ${spool.nozzle_temp_max || '?'}&deg;C</div>
-            </div>
-            <div class="detail-item">
-                <div class="detail-label">Bed Temp</div>
-                <div class="detail-value">${spool.bed_temp || '?'}&deg;C</div>
-            </div>
-            <div class="detail-item">
-                <div class="detail-label">Diameter</div>
-                <div class="detail-value">${spool.diameter || 1.75}mm</div>
-            </div>` : ''}
-            <div class="detail-item">
-                <div class="detail-label">First Seen</div>
-                <div class="detail-value" title="${escapeHtml(timestampLabel(spool.first_seen))}">${timeAgo(spool.first_seen)}</div>
-            </div>
-            <div class="detail-item">
-                <div class="detail-label">Last Seen</div>
-                <div class="detail-value" title="${escapeHtml(timestampLabel(spool.last_seen))}">${timeAgo(spool.last_seen)}</div>
-            </div>
-            <div class="detail-item">
-                <div class="detail-label">${spool.is_active ? 'Location' : 'Last location'}</div>
-                <div class="detail-value">${escapeHtml(location)}</div>
-            </div>
+            ${details.map(([label, value]) => `<div class="detail-item"><div class="detail-label">${escapeHtml(label)}</div><div class="detail-value">${escapeHtml(value)}</div></div>`).join('')}
         </div>
 
         <div class="editable-field">
             <label for="edit-name">Custom Name</label>
             <input type="text" id="edit-name" value="${escapeHtml(spool.custom_name || '')}" placeholder="Give this spool a name...">
         </div>
-        ${external ? `<div class="editable-field">
-            <label for="edit-percent">Remaining filament (%) · Manual estimate</label>
-            <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.remain_percent ?? '')}" placeholder="Unknown">
-        </div>` : ''}
-        ${weightTracked ? `<div class="editable-field">
-            <label>Weight Offset (grams)</label>
-            <input type="number" id="edit-offset" value="${spool.weight_offset || 0}" placeholder="0" step="1">
-            <span class="field-hint">Adjust if the reported weight doesn't match reality. Use negative to reduce, positive to increase.</span>
-        </div>` : ''}
+        <div class="editable-field">
+            <label for="edit-capacity">Full filament weight (g)</label>
+            <input type="number" id="edit-capacity" min="1" step="1" value="${escapeHtml(spool.manual_spool_weight ?? '')}" placeholder="${quantity(spool.reported_spool_weight, 'g', 'Unknown')}">
+            <span class="field-hint">Printer capacity: ${quantity(spool.reported_spool_weight, 'g')}. Leave blank to use the printer value.</span>
+        </div>
+        <div class="editable-field">
+            <label for="edit-percent">Remaining filament (%)</label>
+            <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.manual_remain_percent ?? '')}" placeholder="${quantity(spool.reported_remain_percent, '%', 'Unknown')}">
+            <span class="field-hint">Printer remaining: ${quantity(spool.reported_remain_percent, '%')}. Leave blank to follow the printer.</span>
+        </div>
+        <div class="editable-field">
+            <label for="edit-offset">Weight Offset (grams)</label>
+            <input type="number" id="edit-offset" value="${escapeHtml(spool.weight_offset ?? 0)}" step="1" placeholder="0">
+            <span class="field-hint">Added to the calculated remaining weight.</span>
+        </div>
         <div class="editable-field">
             <label for="edit-notes">Notes</label>
             <textarea id="edit-notes" placeholder="Add notes...">${escapeHtml(spool.notes || '')}</textarea>
@@ -734,29 +728,37 @@ function renderModal(spool) {
             <span class="form-message" id="spool-edit-message" role="status"></span>
         </div>
 
+        <section class="chart-section">
+            <h3>Usage History</h3>
+            <div class="chart-container" id="usage-chart"></div>
+            <div class="history-scroll">
+                <table class="usage-table" aria-label="Usage history">
+                    <thead><tr><th>Date and time</th><th>Event</th><th>Remaining</th><th>Weight</th><th>Print job</th></tr></thead>
+                    <tbody id="usage-rows"></tbody>
+                </table>
+            </div>
+            <div id="history-paging" class="history-paging" hidden>
+                <button type="button" id="history-previous">Newer</button>
+                <span id="history-page"></span>
+                <button type="button" id="history-next">Older</button>
+            </div>
+        </section>
         ${external ? `<div class="chart-section">
             <h3>Mount history</h3>
             ${events.length ? `<ul class="mount-events">${events.map(event => `<li><span>${event.event_type === 'mounted' ? 'Mounted' : 'Removed'}</span> <time>${escapeHtml(timestampLabel(event.timestamp))}</time></li>`).join('')}</ul>`
                 : '<p class="no-usage-note">No mounts recorded yet.</p>'}
         </div>` : ''}
-        ${!external || spool.history?.length ? `<div class="chart-section">
-            <h3>${external ? 'Manual estimate history' : 'Usage History'}</h3>
-            ${!external && spool.is_rfid === 0 ? '<p class="no-usage-note">Usage tracking is not available for non-RFID spools. Remaining percentage is an estimate based on AMS rotation tracking.</p>' : ''}
-            <div class="chart-container"><canvas id="usage-chart"></canvas></div>
-        </div>` : ''}
     `;
 
     // Attach event listeners (inline onclick is blocked by CSP)
     document.getElementById('modal-close-btn').addEventListener('click', closeModal);
-    document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool.tray_uuid));
+    document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool));
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
     const iconContainer = document.getElementById('modal-spool-icon');
     iconContainer.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
 
-    if (spool.history && spool.history.length > 0) {
-        drawChart(spool.history, spool.color_hex);
-    }
+    renderUsageHistory(spool);
 }
 
 async function deleteSpool(trayUuid) {
@@ -772,20 +774,29 @@ async function deleteSpool(trayUuid) {
     }
 }
 
-async function saveSpool(trayUuid) {
-    const customName = document.getElementById('edit-name').value;
-    const notes = document.getElementById('edit-notes').value;
-    const offsetEl = document.getElementById('edit-offset');
-    const percentEl = document.getElementById('edit-percent');
+async function saveSpool(spool) {
+    const trayUuid = spool.tray_uuid;
     const message = document.getElementById('spool-edit-message');
     const saveButton = document.getElementById('modal-save-btn');
-    const payload = { custom_name: customName, notes: notes };
-    if (percentEl) {
-        if (!percentEl.reportValidity()) return;
-        payload.remain_percent = percentEl.value === '' ? null : Number(percentEl.value);
+    if (saveButton.disabled) return;
+    const payload = {};
+    const name = document.getElementById('edit-name').value;
+    const notes = document.getElementById('edit-notes').value;
+    if (name !== (spool.custom_name || '')) payload.custom_name = name;
+    if (notes !== (spool.notes || '')) payload.notes = notes;
+    for (const [id, key, previous, empty] of [
+        ['edit-capacity', 'spool_weight', spool.manual_spool_weight ?? null, null],
+        ['edit-percent', 'remain_percent', spool.manual_remain_percent ?? null, null],
+        ['edit-offset', 'weight_offset', spool.weight_offset ?? 0, 0],
+    ]) {
+        const field = document.getElementById(id);
+        if (!field.reportValidity()) return;
+        const value = field.value === '' ? empty : Number(field.value);
+        if (value !== previous) payload[key] = value;
     }
-    if (offsetEl) {
-        payload.weight_offset = parseInt(offsetEl.value) || 0;
+    if (!Object.keys(payload).length) {
+        message.textContent = 'No changes';
+        return;
     }
 
     saveButton.disabled = true;
@@ -799,9 +810,9 @@ async function saveSpool(trayUuid) {
         if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
         message.textContent = 'Saved';
         await loadAll();
-        if (externalDetailOpen()) {
+        if (detailOpen()) {
             const updated = await fetchJSON(`/api/spools/${trayUuid}`);
-            if (externalDetailOpen()) {
+            if (detailOpen()) {
                 renderModal(updated);
                 document.getElementById('spool-edit-message').textContent = 'Saved';
             }
@@ -812,54 +823,75 @@ async function saveSpool(trayUuid) {
         saveButton.disabled = false;
     }
 
-    function externalDetailOpen() {
-        return percentEl && document.getElementById('modal-overlay').classList.contains('open')
+    function detailOpen() {
+        return document.getElementById('modal-overlay').classList.contains('open')
             && document.getElementById('modal-save-btn') === saveButton;
     }
 }
 
-function drawChart(history, colorHex) {
-    const ctx = document.getElementById('usage-chart');
-    if (!ctx) return;
+function renderUsageHistory(spool) {
+    const readings = spool.history || [];
+    const rows = [
+        ...readings.map(r => ({ ...r, event: 'Reading' })),
+        ...(spool.print_usage || []).map(r => ({ timestamp: r.timestamp, job_name: r.job_name, event: 'Feed used' })),
+    ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+    drawUsageChart(readings);
 
-    const sorted = [...history].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-    const labels = sorted.map(h => {
-        const d = new Date(h.timestamp + 'Z');
-        return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const pageSize = 20;
+    const lastPage = Math.max(0, Math.ceil(rows.length / pageSize) - 1);
+    let page = 0;
+    const previous = document.getElementById('history-previous');
+    const next = document.getElementById('history-next');
+    previous.onclick = () => { if (page > 0) { page--; showPage(); } };
+    next.onclick = () => { if (page < lastPage) { page++; showPage(); } };
+    document.getElementById('history-paging').hidden = lastPage === 0;
+    function showPage() {
+        const visible = rows.slice(page * pageSize, (page + 1) * pageSize);
+        document.getElementById('usage-rows').innerHTML = visible.length ? visible.map(r =>
+            `<tr><td>${escapeHtml(timestampLabel(r.timestamp))}</td><td>${r.event}</td>
+                 <td>${quantity(r.remain_percent, '%', '—')}</td><td>${quantity(r.remaining_grams, 'g', '—')}</td>
+                 <td>${escapeHtml(r.job_name || '—')}</td></tr>`
+        ).join('') : '<tr><td colspan="5">No usage recorded yet.</td></tr>';
+        document.getElementById('history-page').textContent = `${page + 1} / ${lastPage + 1}`;
+        previous.disabled = page === 0;
+        next.disabled = page === lastPage;
+    }
+    showPage();
+}
+
+function drawUsageChart(readings) {
+    const container = document.getElementById('usage-chart');
+    const samples = readings
+        .filter(r => Number.isFinite(r.remain_percent))
+        .map(r => ({ time: utcDate(r.timestamp).getTime(), percent: r.remain_percent }))
+        .filter(s => Number.isFinite(s.time))
+        .sort((a, b) => a.time - b.time);
+    if (!samples.length) {
+        container.textContent = 'No remaining-filament readings yet.';
+        return;
+    }
+
+    const first = samples[0].time, last = samples[samples.length - 1].time;
+    const left = 42, right = 414, top = 12, bottom = 130;
+    const points = samples.map(s => ({
+        x: first === last ? (left + right) / 2 : left + (s.time - first) / (last - first) * (right - left),
+        y: bottom - s.percent / 100 * (bottom - top),
+    }));
+    const tickLabel = time => new Date(time).toLocaleString(undefined, {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
     });
-    const data = sorted.map(h => h.remain_percent);
-    const color = hexToRgb(colorHex);
-
-    if (typeof Chart === 'undefined') return;
-
-    if (chartInstance) chartInstance.destroy();
-    chartInstance = new Chart(ctx, {
-        type: 'line',
-        data: {
-            labels: labels,
-            datasets: [{
-                label: 'Remaining %',
-                data: data,
-                borderColor: color,
-                backgroundColor: color.replace('rgb', 'rgba').replace(')', ', 0.15)'),
-                fill: true,
-                tension: 0.3,
-                pointRadius: 3,
-                pointBackgroundColor: color,
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            scales: {
-                y: { min: 0, max: 100, ticks: { color: '#9e9e9e' }, grid: { color: '#2a2a4a' } },
-                x: { ticks: { color: '#9e9e9e', maxTicksLimit: 8 }, grid: { color: '#2a2a4a' } },
-            },
-            plugins: {
-                legend: { display: false },
-            }
-        }
-    });
+    const ticks = [0, 25, 50, 75, 100].map(percent => {
+        const y = bottom - percent / 100 * (bottom - top);
+        return `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}"/>
+                <text x="${left - 5}" y="${y + 4}" text-anchor="end">${percent}%</text>`;
+    }).join('');
+    const dates = first === last ? `<text x="${(left + right) / 2}" y="154" text-anchor="middle">${escapeHtml(tickLabel(first))}</text>`
+        : `<text x="${left}" y="154">${escapeHtml(tickLabel(first))}</text><text x="${right}" y="154" text-anchor="end">${escapeHtml(tickLabel(last))}</text>`;
+    const markers = points.map((p, i) => `<circle cx="${p.x}" cy="${p.y}" r="3"><title>${escapeHtml(new Date(samples[i].time).toLocaleString())} · ${samples[i].percent}%</title></circle>`).join('');
+    container.innerHTML = `<svg viewBox="0 0 426 164" role="img" aria-label="Remaining filament percentage over time">
+        ${ticks}${dates}
+        <polyline points="${points.map(p => `${p.x},${p.y}`).join(' ')}"/>${markers}
+    </svg>`;
 }
 
 // ---- Init ----

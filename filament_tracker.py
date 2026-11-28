@@ -36,6 +36,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
 from flask import Flask, render_template, jsonify, request
+from bambu_mqtt import tray_profile
+import spool_print_usage
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +64,7 @@ class FilamentTracker:
         self.test_mode = test_mode
         self.api_key = api_key
         self._active_alerts: List[Dict] = []
+        self._dismissed_alerts = set()
         self._ams_info: Dict[int, Dict] = {}  # per-unit: temp, humidity, tray_count
         self._tray_now: int = -1  # global tray index currently in use (-1 = none)
         self._db_lock = threading.Lock()
@@ -72,6 +75,11 @@ class FilamentTracker:
 
         self._init_db()
         self._app = self._create_flask_app()
+        self._print_usage = spool_print_usage.PrintUsageRecorder(self._get_conn, self._db_lock)
+        if bridge and hasattr(bridge, 'on_report'):
+            bridge.on_report(lambda report: self._print_usage.observe(report, self._tray_now))
+            if hasattr(bridge, 'on_connect'):
+                bridge.on_connect(self._print_usage.reset_connection)
         if bridge and hasattr(bridge, 'on_external_spool'):
             bridge.on_external_spool(self.update_external_spool)
 
@@ -136,6 +144,8 @@ class FilamentTracker:
                 "weight_offset": "INTEGER DEFAULT 0",
                 "source": "TEXT NOT NULL DEFAULT 'ams'",
                 "external_pending": "TEXT",
+                "manual_spool_weight": "INTEGER",
+                "manual_remain_percent": "INTEGER",
             }
             existing = {row[1] for row in conn.execute("PRAGMA table_info(spools)")}
             for col, col_type in _MIGRATION_COLUMNS.items():
@@ -143,6 +153,19 @@ class FilamentTracker:
                     conn.execute(f"ALTER TABLE spools ADD COLUMN {col} {col_type}")
             conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS mounted_external ON spools(source)
                             WHERE source = 'external' AND is_active = 1""")
+            if 'manual_remain_percent' not in existing:
+                # Earlier external rows stored manual estimates in the only percentage column.
+                conn.execute("""UPDATE spools SET manual_remain_percent = remain_percent, remain_percent = NULL
+                                WHERE source = 'external'""")
+            history_columns = {row[1] for row in conn.execute("PRAGMA table_info(usage_history)")}
+            if 'is_placeholder' not in history_columns:
+                conn.execute("ALTER TABLE usage_history ADD COLUMN is_placeholder INTEGER NOT NULL DEFAULT 0")
+                # The old AMS non-RFID path manufactured a 100% sample on insertion.
+                # Keep its bytes for historical compatibility but exclude it from observations.
+                conn.execute("""UPDATE usage_history SET is_placeholder = 1 WHERE remain_percent = 100
+                                AND tray_uuid IN (SELECT tray_uuid FROM spools WHERE source='ams' AND is_rfid=0)""")
+                conn.execute("UPDATE spools SET remain_percent = NULL WHERE source='ams' AND is_rfid=0 AND remain_percent=100")
+            spool_print_usage.install(conn)
 
     def _get_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -161,6 +184,50 @@ class FilamentTracker:
     @staticmethod
     def _mounted_external(conn):
         return conn.execute("SELECT * FROM spools WHERE source = 'external' AND is_active = 1").fetchone()
+
+    @staticmethod
+    def _update_reported_fields(conn, tray_uuid, fields):
+        if not fields:
+            return
+        values = dict(fields)
+        if values.pop('zero_without_weight', False):
+            weight = conn.execute("SELECT spool_weight FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
+            if weight and weight[0] > 0:
+                values['remain_percent'] = 0
+        if not values:
+            return
+        for key in ('material_type', 'color_hex'):
+            if key in values:
+                values[key] = values[key] or ''
+        if 'spool_weight' in values:
+            values['spool_weight'] = values['spool_weight'] or 0
+        assignments = ', '.join(f'{key} = ?' for key in values)
+        conn.execute(f'UPDATE spools SET {assignments} WHERE tray_uuid = ?', (*values.values(), tray_uuid))
+
+    def _record_level(self, conn, before, after, now):
+        """Record one effective level reading per change within the inventory transaction."""
+        current = self._spool_to_dict(after)
+        percent, grams = current['remain_percent'], current['remaining_grams']
+        if percent is None:
+            return
+        if before is not None:
+            previous = self._spool_to_dict(before)
+            if (percent, grams) == (previous['remain_percent'], previous['remaining_grams']):
+                return
+        state = getattr(self.bridge, 'state', None)
+        job = None
+        if state and current['is_active'] and getattr(state, 'gcode_state', None) in ('RUNNING', 'PAUSE'):
+            slot = None
+            if current['source'] == 'external':
+                slot = 254
+            elif current['last_ams_unit'] is not None and current['last_tray_slot'] is not None:
+                slot = current['last_ams_unit'] * 4 + current['last_tray_slot']
+            if self._tray_now == slot:
+                job = state.job_name or None
+        # -1 represents unknown in older, NOT NULL history schemas.
+        conn.execute("""INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams, job_name)
+                        VALUES (?, ?, ?, ?, ?)""",
+                     (current['tray_uuid'], now, percent, grams if grams is not None else -1, job))
 
     @staticmethod
     def _unmount_external(conn, row, now):
@@ -188,6 +255,8 @@ class FilamentTracker:
                 VALUES (?, 'external', ?, ?, 0, NULL, NULL, ?, ?, 1, 0, ?)""",
                 (tray_uuid, metadata.get('material_type') or '', metadata.get('color_hex') or '',
                  now, now, pending_json))
+            self._update_reported_fields(conn, tray_uuid, metadata)
+            self._record_level(conn, None, self._mounted_external(conn), now)
         conn.execute("INSERT INTO spool_mount_events (tray_uuid, event_type, timestamp) VALUES (?, 'mounted', ?)",
                      (tray_uuid, now))
         return tray_uuid
@@ -206,7 +275,7 @@ class FilamentTracker:
                 self._unmount_external(conn, current, now)
                 return
             if current is None:
-                if any(changes.values()) or selected:
+                if any(changes.get(key) for key in fields) or selected:
                     self._mount_external(conn, None, changes, now)
                 return
 
@@ -220,18 +289,18 @@ class FilamentTracker:
                         changes.pop(key)
                     else:
                         del pending[key]
-                elif value and current[key] and value != current[key]:
+                elif key in fields and value and current[key] and value != current[key]:
                     conflict = True
             if conflict:
                 # A delta describing a different roll may include only one field.
                 # Wait for the other field; the old roll's color/type does not identify the new one.
                 self._mount_external(conn, current, changes, now)
                 return
-            material = changes.get('material_type', current['material_type']) or ''
-            color = changes.get('color_hex', current['color_hex']) or ''
-            conn.execute("""UPDATE spools SET material_type = ?, color_hex = ?, last_seen = ?, external_pending = ?
-                            WHERE tray_uuid = ?""", (material, color, now, json.dumps(pending) if pending else None,
-                                                     current['tray_uuid']))
+            self._update_reported_fields(conn, current['tray_uuid'], changes)
+            conn.execute("UPDATE spools SET last_seen = ?, external_pending = ? WHERE tray_uuid = ?",
+                         (now, json.dumps(pending) if pending else None, current['tray_uuid']))
+            if changes:
+                self._record_level(conn, current, self._mounted_external(conn), now)
 
     # =========================================================================
     # AMS Data Processing
@@ -250,13 +319,6 @@ class FilamentTracker:
             if not ams_units:
                 return
             now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
-            active_uuids = set()
-            logger.debug(f"AMS data received: {len(ams_units)} unit(s)")
-
-            job_name = ""
-            if self.bridge and hasattr(self.bridge, 'state'):
-                job_name = self.bridge.state.job_name or ""
-
             # Capture per-unit environment data (temp, humidity, tray count)
             for unit in ams_units:
                 uid = int(unit.get("id", 0))
@@ -275,153 +337,60 @@ class FilamentTracker:
             if not any('tray' in unit for unit in ams_units):
                 return  # Environment-only report; inventory is unchanged.
 
-            with self._db_lock:
-                conn = self._get_conn()
-                try:
-                    for unit in ams_units:
-                        ams_id = int(unit.get("id", 0))
-                        trays = unit.get("tray", [])
-                        for tray in trays:
-                            tray_uuid = tray.get("tray_uuid", "")
-                            remain = tray.get("remain", -1)
-                            tray_id = int(tray.get("id", 0))
-                            tray_type = tray.get("tray_type", "")
-
-                            has_rfid = bool(tray_uuid and tray_uuid.replace("0", "") != "")
-
-                            if remain == -1 and has_rfid:
-                                continue
-                            if remain == -1 and not has_rfid and not tray_type:
-                                continue
-
-                            if not has_rfid:
-                                remain = 100
-                                material = tray_type or "Unknown"
-                                color = tray.get("tray_color", "FFFFFFFF")
-                                # Use only RGB (first 6 chars) in ID — alpha can vary between boots
-                                tray_uuid = f"{SYNTHETIC_ID_PREFIX}{material}_{color[:6]}"
-                                logger.info(f"Non-RFID spool detected: {material} #{color[:6]} in AMS {ams_id} slot {tray_id}")
-
-                            active_uuids.add(tray_uuid)
-                            is_rfid = 1 if has_rfid else 0
-
-                            existing = conn.execute(
-                                "SELECT remain_percent, low_alert_sent FROM spools WHERE tray_uuid = ?",
-                                (tray_uuid,)
-                            ).fetchone()
-
-                            color_hex = tray.get("tray_color", "FFFFFFFF")
-                            spool_weight = int(tray.get("tray_weight", "250") or "250")
-                            cols = tray.get("cols", [])
-
-                            if existing:
-                                old_remain = existing["remain_percent"]
-                                conn.execute("""
-                                    UPDATE spools SET
-                                        material_type = ?, color_hex = ?, color_names = ?,
-                                        spool_weight = ?, remain_percent = ?,
-                                        filament_name = ?, sub_brand = ?,
-                                        diameter = ?, nozzle_temp_min = ?, nozzle_temp_max = ?,
-                                        bed_temp = ?, drying_temp = ?, drying_time = ?,
-                                        last_seen = ?, last_ams_unit = ?, last_tray_slot = ?,
-                                        is_active = 1, tag_uid = ?, is_rfid = ?
-                                    WHERE tray_uuid = ?
-                                """, (
-                                    tray.get("tray_type", "Unknown"),
-                                    color_hex,
-                                    json.dumps(cols) if cols else None,
-                                    spool_weight,
-                                    remain,
-                                    tray.get("tray_id_name", ""),
-                                    tray.get("tray_sub_brands", ""),
-                                    float(tray.get("tray_diameter", "1.75") or "1.75"),
-                                    int(tray.get("nozzle_temp_min", "0") or "0"),
-                                    int(tray.get("nozzle_temp_max", "0") or "0"),
-                                    int(tray.get("bed_temp", "0") or "0"),
-                                    int(tray.get("drying_temp", "0") or "0"),
-                                    int(tray.get("drying_time", "0") or "0"),
-                                    now, ams_id, tray_id,
-                                    tray.get("tag_uid", ""),
-                                    is_rfid,
-                                    tray_uuid
-                                ))
-
-                                if old_remain != remain:
-                                    remaining_grams = int((remain / 100) * spool_weight)
-                                    conn.execute("""
-                                        INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams, job_name)
-                                        VALUES (?, ?, ?, ?, ?)
-                                    """, (tray_uuid, now, remain, remaining_grams, job_name))
-                            else:
-                                conn.execute("""
-                                    INSERT INTO spools (
-                                        tray_uuid, tag_uid, material_type, color_hex, color_names,
-                                        spool_weight, remain_percent, filament_name, sub_brand,
-                                        diameter, nozzle_temp_min, nozzle_temp_max,
-                                        bed_temp, drying_temp, drying_time,
-                                        first_seen, last_seen, last_ams_unit, last_tray_slot,
-                                        is_active, is_rfid
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                                """, (
-                                    tray_uuid,
-                                    tray.get("tag_uid", ""),
-                                    tray.get("tray_type", "Unknown"),
-                                    color_hex,
-                                    json.dumps(cols) if cols else None,
-                                    spool_weight,
-                                    remain,
-                                    tray.get("tray_id_name", ""),
-                                    tray.get("tray_sub_brands", ""),
-                                    float(tray.get("tray_diameter", "1.75") or "1.75"),
-                                    int(tray.get("nozzle_temp_min", "0") or "0"),
-                                    int(tray.get("nozzle_temp_max", "0") or "0"),
-                                    int(tray.get("bed_temp", "0") or "0"),
-                                    int(tray.get("drying_temp", "0") or "0"),
-                                    int(tray.get("drying_time", "0") or "0"),
-                                    now, now, ams_id, tray_id,
-                                    is_rfid
-                                ))
-
-                                remaining_grams = int((remain / 100) * spool_weight)
-                                conn.execute("""
-                                    INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams, job_name)
-                                    VALUES (?, ?, ?, ?, ?)
-                                """, (tray_uuid, now, remain, remaining_grams, job_name))
-
-                            # Low filament alert check (RFID spools only)
-                            offset = 0
-                            if existing:
-                                offset_row = conn.execute(
-                                    "SELECT weight_offset FROM spools WHERE tray_uuid = ?", (tray_uuid,)
-                                ).fetchone()
-                                offset = (offset_row["weight_offset"] or 0) if offset_row else 0
-                            remaining_grams = max(0, int((remain / 100) * spool_weight) + offset)
-                            low_alert_sent = existing["low_alert_sent"] if existing else 0
-
-                            if is_rfid and self.low_alert_grams > 0 and remaining_grams < self.low_alert_grams:
-                                if not low_alert_sent:
-                                    self._trigger_low_alert(conn, tray_uuid, tray, remaining_grams, spool_weight, ams_id, tray_id)
-                            elif low_alert_sent:
-                                conn.execute("UPDATE spools SET low_alert_sent = 0 WHERE tray_uuid = ?", (tray_uuid,))
-
-                    # Mark removed spools as inactive
-                    if active_uuids:
-                        placeholders = ','.join('?' * len(active_uuids))
-                        conn.execute(
-                            f"UPDATE spools SET is_active = 0 WHERE source = 'ams' AND is_active = 1 AND tray_uuid NOT IN ({placeholders})",
-                            list(active_uuids)
-                        )
-                    else:
-                        conn.execute("UPDATE spools SET is_active = 0 WHERE source = 'ams' AND is_active = 1")
-
-                    conn.commit()
-                finally:
-                    conn.close()
+            with self._db_lock, closing(self._get_conn()) as conn, conn:
+                for unit in ams_units:
+                    ams_id = int(unit.get('id', 0))
+                    if unit.get('tray') == []:
+                        conn.execute("UPDATE spools SET is_active=0 WHERE source='ams' AND last_ams_unit=?", (ams_id,))
+                    for tray in unit.get('tray', []):
+                        self._update_ams_tray(conn, ams_id, tray, now)
 
             self._refresh_alerts()
 
         except Exception as e:
             logger.error(f"Error processing AMS data: {e}", exc_info=True)
+
+    def _update_ams_tray(self, conn, ams_id, tray, now):
+        tray_id = int(tray.get('id', 0))
+        current = conn.execute("""SELECT * FROM spools WHERE source = 'ams' AND is_active = 1
+                                  AND last_ams_unit = ? AND last_tray_slot = ?""",
+                               (ams_id, tray_id)).fetchone()
+        tray_uuid = tray.get('tray_uuid') or ''
+        has_rfid = bool(tray_uuid.strip('0'))
+        if not has_rfid:
+            if 'tray_uuid' not in tray and current and len(tray) > 1 and 'tray_type' not in tray:
+                # Some deltas contain only a percentage or profile change.
+                tray_uuid, has_rfid = current['tray_uuid'], bool(current['is_rfid'])
+            elif tray.get('tray_type'):
+                color = tray.get('tray_color') or (current['color_hex'] if current else '')
+                tray_uuid = f"{SYNTHETIC_ID_PREFIX}{tray['tray_type']}_{color[:6].upper()}"
+            else:
+                tray_uuid = ''
+        if current and current['tray_uuid'] != tray_uuid:
+            conn.execute("UPDATE spools SET is_active=0 WHERE tray_uuid=?", (current['tray_uuid'],))
+        if not tray_uuid:
+            return
+        before = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+        conn.execute("""INSERT INTO spools(tray_uuid, material_type, color_hex, spool_weight, remain_percent,
+                                         diameter, first_seen, last_seen, last_ams_unit, last_tray_slot, is_rfid)
+                        VALUES (?, '', '', 0, NULL, NULL, ?, ?, ?, ?, ?)
+                        ON CONFLICT(tray_uuid) DO UPDATE SET last_seen=excluded.last_seen,
+                          last_ams_unit=excluded.last_ams_unit, last_tray_slot=excluded.last_tray_slot,
+                          is_active=1, is_rfid=excluded.is_rfid""",
+                     (tray_uuid, now, now, ams_id, tray_id, int(has_rfid)))
+        profile = tray_profile(tray, has_rfid)
+        if 'tag_uid' in tray:
+            profile['tag_uid'] = tray['tag_uid']
+        if 'cols' in tray:
+            profile['color_names'] = json.dumps(tray['cols']) if tray['cols'] else None
+        self._update_reported_fields(conn, tray_uuid, profile)
+        row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+        self._record_level(conn, before, row, now)
+        level = self._spool_to_dict(row)
+        if has_rfid and level['is_low'] and not row['low_alert_sent']:
+            self._trigger_low_alert(conn, tray_uuid, tray, level['remaining_grams'], level['spool_weight'], ams_id, tray_id)
+        elif not level['is_low'] and row['low_alert_sent']:
+            conn.execute("UPDATE spools SET low_alert_sent=0 WHERE tray_uuid=?", (tray_uuid,))
 
     def _trigger_low_alert(self, conn, tray_uuid, tray, remaining_grams, spool_weight, ams_id, tray_id):
         """Send low filament alert via web UI and optionally FCM."""
@@ -432,6 +401,7 @@ class FilamentTracker:
 
         alert = {
             "tray_uuid": tray_uuid,
+            "source": "ams",
             "material": material,
             "color": color,
             "remaining_grams": remaining_grams,
@@ -468,30 +438,32 @@ class FilamentTracker:
         """Rebuild the active alerts list from the database based on current threshold."""
         if self.low_alert_grams <= 0:
             self._active_alerts = []
+            self._dismissed_alerts.clear()
             return
         with self._db_lock:
             conn = self._get_conn()
             try:
-                rows = conn.execute("""
-                    SELECT tray_uuid, material_type, color_hex, spool_weight, remain_percent,
-                           last_ams_unit, last_tray_slot, is_rfid, weight_offset
-                    FROM spools WHERE is_active = 1 AND is_rfid = 1
-                """).fetchall()
+                rows = conn.execute("SELECT * FROM spools WHERE is_active = 1").fetchall()
                 self._active_alerts = []
+                low_ids = set()
                 for r in rows:
-                    offset = r["weight_offset"] or 0
-                    remaining_grams = max(0, int((r["remain_percent"] / 100) * r["spool_weight"]) + offset)
-                    if remaining_grams < self.low_alert_grams:
+                    level = self._spool_to_dict(r)
+                    if level['is_low']:
+                        low_ids.add(r['tray_uuid'])
+                        if r['tray_uuid'] in self._dismissed_alerts:
+                            continue
                         self._active_alerts.append({
                             "tray_uuid": r["tray_uuid"],
+                            "source": r["source"],
                             "material": r["material_type"],
                             "color": r["color_hex"],
-                            "remaining_grams": remaining_grams,
-                            "spool_weight": r["spool_weight"],
+                            "remaining_grams": level['remaining_grams'],
+                            "spool_weight": level['spool_weight'],
                             "tray_slot": r["last_tray_slot"],
                             "ams_unit": r["last_ams_unit"],
                             "is_rfid": r["is_rfid"],
                         })
+                self._dismissed_alerts.intersection_update(low_ids)
             finally:
                 conn.close()
 
@@ -692,10 +664,11 @@ class FilamentTracker:
                         return jsonify({"error": "Spool not found"}), 404
                     spool = tracker._spool_to_dict(row)
                     history = conn.execute(
-                        "SELECT * FROM usage_history WHERE tray_uuid = ? ORDER BY timestamp",
+                        "SELECT * FROM usage_history WHERE tray_uuid = ? AND is_placeholder=0 ORDER BY timestamp, id",
                         (tray_uuid,)
                     ).fetchall()
                     spool["history"] = [tracker._history_to_dict(h) for h in history]
+                    spool["print_usage"] = spool_print_usage.for_spool(conn, tray_uuid)
                     spool["events"] = [dict(event) for event in conn.execute("""
                         SELECT event_type, timestamp FROM spool_mount_events WHERE tray_uuid = ? ORDER BY id DESC
                     """, (tray_uuid,))]
@@ -709,7 +682,7 @@ class FilamentTracker:
                 conn = tracker._get_conn()
                 try:
                     rows = conn.execute(
-                        "SELECT * FROM usage_history WHERE tray_uuid = ? ORDER BY timestamp",
+                        "SELECT * FROM usage_history WHERE tray_uuid = ? AND is_placeholder=0 ORDER BY timestamp, id",
                         (tray_uuid,)
                     ).fetchall()
                     return jsonify([tracker._history_to_dict(r) for r in rows])
@@ -721,38 +694,35 @@ class FilamentTracker:
             auth_error = require_api_key()
             if auth_error:
                 return auth_error
-            data = request.get_json()
-            if not data:
-                return jsonify({"error": "No data provided"}), 400
-
-            allowed_fields = {'custom_name', 'notes', 'remain_percent', 'weight_offset'}
-            updates = {k: v for k, v in data.items() if k in allowed_fields}
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({"error": "Expected a JSON object"}), 400
+            updates = {key: data[key] for key in ('custom_name', 'notes', 'weight_offset') if key in data}
+            for key, minimum, maximum in [('spool_weight', 1, 2147483647), ('remain_percent', 0, 100),
+                                           ('weight_offset', -2147483647, 2147483647)]:
+                if key not in data:
+                    continue
+                value = data[key]
+                if value is not None or key == 'weight_offset':
+                    if type(value) is not int or not minimum <= value <= maximum:
+                        return jsonify({"error": f"{key} must be an integer between {minimum} and {maximum}"}), 400
+                updates[key if key == 'weight_offset' else 'manual_' + key] = value
+            if any(updates[key] is not None and not isinstance(updates[key], str)
+                   for key in ('custom_name', 'notes') if key in updates):
+                return jsonify({"error": "Name and notes must be text"}), 400
             if not updates:
                 return jsonify({"error": "No valid fields to update"}), 400
-
-            with tracker._db_lock:
-                conn = tracker._get_conn()
-                try:
-                    spool = conn.execute("SELECT source, remain_percent FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
-                    if not spool:
-                        return jsonify({"error": "Not found"}), 404
-                    if spool['source'] == 'external' and 'remain_percent' in updates:
-                        percent = updates['remain_percent']
-                        if percent is not None and (type(percent) is not int or not 0 <= percent <= 100):
-                            return jsonify({"error": "Remaining percentage must be an integer from 0 to 100 or null"}), 400
-                        if percent is not None and percent != spool['remain_percent']:
-                            # Older databases require numeric grams. -1 represents an unmeasured value.
-                            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
-                            conn.execute("""INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams)
-                                            VALUES (?, ?, ?, -1)""", (tray_uuid, now, percent))
-                    set_clause = ', '.join(f"{k} = ?" for k in updates)
-                    values = list(updates.values()) + [tray_uuid]
-                    conn.execute(f"UPDATE spools SET {set_clause} WHERE tray_uuid = ?", values)
-                    conn.commit()
-                    row = conn.execute("SELECT * FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
-                    return jsonify(tracker._spool_to_dict(row)) if row else (jsonify({"error": "Not found"}), 404)
-                finally:
-                    conn.close()
+            with tracker._db_lock, closing(tracker._get_conn()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                previous = conn.execute("SELECT * FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
+                if previous is None:
+                    return jsonify({"error": "Not found"}), 404
+                set_clause = ', '.join(f"{key} = ?" for key in updates)
+                conn.execute(f"UPDATE spools SET {set_clause} WHERE tray_uuid = ?", (*updates.values(), tray_uuid))
+                row = conn.execute("SELECT * FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
+                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                tracker._record_level(conn, previous, row, now)
+                return jsonify(tracker._spool_to_dict(row))
 
         @app.route('/api/spools/<tray_uuid>', methods=['DELETE'])
         def api_spool_delete(tray_uuid):
@@ -767,6 +737,7 @@ class FilamentTracker:
                         return jsonify({"error": "Spool not found"}), 404
                     conn.execute("DELETE FROM usage_history WHERE tray_uuid = ?", (tray_uuid,))
                     conn.execute("DELETE FROM spool_mount_events WHERE tray_uuid = ?", (tray_uuid,))
+                    spool_print_usage.delete_for_spool(conn, tray_uuid)
                     conn.execute("DELETE FROM spools WHERE tray_uuid = ?", (tray_uuid,))
                     conn.commit()
                     return jsonify({"ok": True})
@@ -818,6 +789,7 @@ class FilamentTracker:
 
         @app.route('/api/alerts')
         def api_alerts():
+            tracker._refresh_alerts()
             return jsonify(tracker._active_alerts)
 
         @app.route('/api/alerts/<tray_uuid>', methods=['DELETE'])
@@ -826,13 +798,8 @@ class FilamentTracker:
             if auth_error:
                 return auth_error
             with tracker._db_lock:
-                conn = tracker._get_conn()
-                try:
-                    conn.execute("UPDATE spools SET low_alert_sent = 0 WHERE tray_uuid = ?", (tray_uuid,))
-                    conn.commit()
-                finally:
-                    conn.close()
-            tracker._active_alerts = [a for a in tracker._active_alerts if a.get("tray_uuid") != tray_uuid]
+                tracker._dismissed_alerts.add(tray_uuid)
+                tracker._active_alerts = [a for a in tracker._active_alerts if a.get("tray_uuid") != tray_uuid]
             return jsonify({"ok": True})
 
         @app.route('/api/settings/alert_threshold', methods=['GET'])
@@ -867,18 +834,21 @@ class FilamentTracker:
     def _spool_to_dict(self, row) -> dict:
         d = dict(row)
         d.pop('external_pending', None)
-        if d['source'] == 'external':
-            for key in ('material_type', 'color_hex', 'spool_weight'):
-                d[key] = d[key] or None
-            d.update(remaining_grams=None, is_low=False)
-            return d
-        weight = d.get("spool_weight", 250)
-        remain = d.get("remain_percent", 0)
-        offset = d.get("weight_offset", 0) or 0
-        d["remaining_grams"] = max(0, int((remain / 100) * weight) + offset)
-        if offset and weight:
-            d["remain_percent"] = max(0, min(100, round(d["remaining_grams"] / weight * 100)))
-        d["is_low"] = self.low_alert_grams > 0 and d["remaining_grams"] < self.low_alert_grams
+        for key in ('material_type', 'color_hex'):
+            d[key] = d[key] or None
+        d['reported_spool_weight'] = d['spool_weight'] or None
+        d['reported_remain_percent'] = d['remain_percent']
+        weight = d['manual_spool_weight'] if d['manual_spool_weight'] is not None else d['reported_spool_weight']
+        raw_percent = d['manual_remain_percent'] if d['manual_remain_percent'] is not None else d['reported_remain_percent']
+        offset = d['weight_offset'] or 0
+        grams = None
+        percent = raw_percent
+        if weight and raw_percent is not None:
+            grams = max(0, raw_percent * weight // 100 + offset)
+            if offset:
+                percent = min(100, round(grams * 100 / weight))
+        d.update(spool_weight=weight, raw_remain_percent=raw_percent, remain_percent=percent, remaining_grams=grams,
+                 is_low=grams is not None and self.low_alert_grams > 0 and grams < self.low_alert_grams)
         return d
 
     def start(self):

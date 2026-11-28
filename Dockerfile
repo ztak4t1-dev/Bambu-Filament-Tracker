@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt requests
 
-COPY bambu_mqtt.py filament_tracker.py get_credentials.py ./
+COPY bambu_mqtt.py filament_tracker.py spool_print_usage.py get_credentials.py ./
 COPY templates/ templates/
 COPY static/ static/
 COPY config.example.py .
