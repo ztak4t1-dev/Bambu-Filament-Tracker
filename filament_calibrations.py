@@ -130,7 +130,7 @@ class CalibrationProfiles:
                 if now - self._attempts.get(preset, -math.inf) < self.RETRY_SECONDS:
                     continue
                 table = self._tables.get(preset)
-                if table and now - table[0] < self.CACHE_SECONDS:
+                if table and index in table[1] and now - table[0] < self.CACHE_SECONDS:
                     continue
                 self._last_request = self._attempts[preset] = now
                 sequence = str(next(self._sequence))
@@ -147,7 +147,7 @@ class CalibrationProfiles:
         sequence = str(report.get("sequence_id", ""))
         preset = next((key for key, value in self._pending.items() if value == sequence), None)
         if not sequence and _diameter(report.get("nozzle_diameter")) == self._nozzle:
-            # Some reports carry a scoped table without an echoed sequence.
+            # Without an echoed sequence, require the reply itself to identify the pending scope.
             scope = _preset(report.get("filament_id"))
             if scope in self._pending:
                 preset = scope

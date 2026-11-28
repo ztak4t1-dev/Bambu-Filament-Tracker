@@ -92,3 +92,14 @@ class CalibrationProfilesTests(unittest.TestCase):
         self.profiles.observe({"command": "extrusion_cali_get", "filament_id": "GFG50",
                                "nozzle_diameter": "0.4", "filaments": [self.row]})
         self.assertEqual(self.profiles.lookup("GFG50", 3), ("PETG Test", 0.021))
+
+    def test_new_index_can_refresh_same_material_before_previous_cache_expires(self):
+        self.select()
+        self.respond([self.row])
+        self.profiles.observe({"vt_tray": {"cali_idx": 7}})
+        self.assertEqual(len(self.sent), 1)
+        self.clock.return_value += self.profiles.RETRY_SECONDS
+        self.profiles.observe({})
+        self.assertEqual(len(self.sent), 2)
+        self.respond([dict(self.row, cali_idx=7, name="New calibration")])
+        self.assertEqual(self.profiles.lookup("GFG50", 7), ("New calibration", 0.021))
