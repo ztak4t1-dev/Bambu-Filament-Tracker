@@ -8,6 +8,9 @@ const API_KEY = document.querySelector('meta[name="api-key"]')?.content || '';
 const BRAND_LOGOS = new Map([
     ['bambu lab', { file: 'bambu-lab.svg', symbol: true }],
     ['polymaker', { file: 'polymaker.png' }],
+    ['overture', { file: 'overture.png' }],
+    ['sunlu', { file: 'sunlu.png' }],
+    ['esun', { file: 'esun.png' }],
 ]);
 
 let spoolsData = [];
@@ -109,9 +112,9 @@ function brandBadge(vendor) {
     if (!name) return '';
     const text = escapeHtml(name);
     const logo = BRAND_LOGOS.get(name.toLowerCase());
-    if (!logo) return `<span class="brand-badge" data-vendor="${escapeHtml(name.toLowerCase())}">${text}</span>`;
+    if (!logo) return `<span class="brand-badge">${text}</span>`;
     const image = `<img src="/static/brands/${logo.file}" alt="${logo.symbol ? '' : text}">`;
-    return `<span class="brand-badge brand-logo">${image}${logo.symbol ? text : ''}</span>`;
+    return `<span class="brand-badge brand-logo" data-vendor="${escapeHtml(name.toLowerCase())}">${image}${logo.symbol ? text : ''}</span>`;
 }
 
 function mismatchedExternal(spool) {

@@ -230,26 +230,16 @@ body {
     border-color: #fff;
 }
 
+.brand-logo[data-vendor="overture"] {
+    background: #202124;
+    border-color: #65717a;
+}
+
 .brand-logo img {
     display: block;
     max-width: min(96px, 100%);
     height: 18px;
     object-fit: contain;
-}
-
-.brand-badge[data-vendor="overture"] {
-    border-inline-start: 4px solid #f6bd68;
-    background: #3b3024;
-}
-
-.brand-badge[data-vendor="sunlu"] {
-    border-inline-start: 4px solid #c8adff;
-    background: #343043;
-}
-
-.brand-badge[data-vendor="esun"] {
-    border-inline-start: 4px solid #71d3e8;
-    background: #233a40;
 }
 
 .change-spool-btn {
