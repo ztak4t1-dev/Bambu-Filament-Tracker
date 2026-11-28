@@ -5,7 +5,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bambu_mqtt import BambuMQTTClient
 from filament_tracker import FilamentTracker
@@ -77,8 +77,11 @@ class ExternalInventoryTest(unittest.TestCase):
         self.assertEqual(2, len(self.inventory()))
         self.assertEqual(200, self.replace(tray_uuid=first, expected_tray_uuid=other).status_code)
         self.report(vt_tray={'tray_type': 'PLA', 'tray_color': '00FF00FF'})
-        self.assertEqual({'material_type': 'PETG', 'color_hex': 'FFFFFFFF', 'tray_uuid': first}, self.holder())
+        live = self.holder()
+        self.assertEqual(('PLA', '00FF00FF', None, first, False),
+                         tuple(live[k] for k in ('material_type', 'color_hex', 'tray_uuid', 'inventory_tray_uuid', 'inventory_matches')))
         self.report(vt_tray={'tray_type': 'PETG', 'tray_color': 'FFFFFFFF'})
+        self.assertTrue(self.holder()['inventory_matches'])
         detail = self.api.get(route).get_json()
         self.assertEqual(['mounted', 'unmounted', 'mounted'], [entry['event_type'] for entry in detail['events']])
         self.assertEqual(('Test roll', 'dry', 60), (detail['custom_name'], detail['notes'], detail['remain_percent']))
@@ -153,6 +156,78 @@ class ExternalInventoryTest(unittest.TestCase):
         self.assertEqual(1, len(self.api.get(route + '/history').get_json()))
         self.api.patch(route, headers=self.headers, json={'spool_weight': None, 'remain_percent': None})
         self.assertEqual(250, self.inventory()[0]['remaining_grams'])
+
+    def test_physical_ams_slots_preserve_profiles_on_sparse_and_full_reports(self):
+        def send(trays):
+            self.report(ams={'ams': [{'id': '0', 'tray': trays}]})
+        def slots():
+            return {s['last_tray_slot']: s for s in self.inventory() if s['is_active']}
+        initial = [{'id': str(slot), 'tray_uuid': '00000000', 'tray_type': 'PLA', 'tray_color': '000000FF',
+                    'tray_info_idx': preset, 'cali_idx': -1}
+                   for slot, preset in [(0, 'GFA00'), (2, 'GFA00'), (3, 'GFL04')]]
+        send(initial + [{'id': '1'}])
+        inventory = slots()
+        self.assertEqual({0, 2, 3}, set(inventory))
+        self.assertEqual(3, len({s['tray_uuid'] for s in inventory.values()}))
+        self.assertEqual(('Bambu PLA Basic', -1, None, 0.02),
+                         tuple(inventory[0][k] for k in ('filament_profile_name', 'calibration_index', 'pressure_advance_k', 'studio_default_k')))
+        send([{'id': '2', 'tray_uuid': '00000000', 'k': '0.000', 'cali_idx': 0}])
+        self.assertEqual((0, 0.0, None), tuple(slots()[2][k] for k in ('calibration_index', 'pressure_advance_k', 'studio_default_k')))
+        self.assertIsNone(slots()[0]['pressure_advance_k'])
+        self.assertEqual(4, self.api.get('/api/status').get_json()['ams_info']['0']['tray_count'])
+        send([{'id': '2', 'k': 'nan', 'cali_idx': True, 'tray_info_idx': {}}])
+        self.assertEqual('GFA00', slots()[2]['filament_profile_id'])
+        self.assertEqual(0.0, slots()[2]['pressure_advance_k'])
+        self.assertEqual(0, slots()[2]['calibration_index'])
+        send([{'id': '2', 'tray_type': 'PETG', 'tray_color': '000000FF', 'tray_info_idx': 'GFG50'}])
+        self.assertEqual(inventory[2]['tray_uuid'], slots()[2]['tray_uuid'])
+        self.assertEqual(('GFG50', None, None), tuple(slots()[2][k] for k in ('filament_profile_id', 'pressure_advance_k', 'calibration_index')))
+        self.start_tracker()
+        self.assertEqual('GFG50', slots()[2]['filament_profile_id'])
+        send([{'id': '2'}])
+        send([{'id': '2', 'tray_type': 'PETG', 'tray_color': '000000FF', 'tray_info_idx': 'GFG50'}])
+        self.assertEqual(inventory[2]['tray_uuid'], slots()[2]['tray_uuid'])
+        self.assertEqual(3, len(self.inventory()))
+
+    def test_external_authoritative_profile_and_default_reference(self):
+        self.report(vt_tray={'id': '255', 'tray_type': 'PETG', 'tray_color': 'FFFFFFFF', 'tray_info_idx': 'GFG50',
+                             'tray_id_name': 'Reported PETG', 'cali_idx': '-1'})
+        first = self.holder()['tray_uuid']
+        self.assertEqual(('Bambu PETG-CF', None, .04), tuple(self.holder()[k] for k in ('filament_profile_name','pressure_advance_k','studio_default_k')))
+        self.report(vir_slot=[{'id': '255', 'k': 0.04}])
+        self.assertEqual(.04, self.holder()['pressure_advance_k'])
+        self.report(vir_slot=[{'id': '255', 'tray_info_idx': 'custom-id'}])
+        self.assertEqual(first, self.holder()['tray_uuid'])
+        self.assertEqual(('custom-id', None, None, None, None), tuple(self.holder()[k] for k in (
+            'filament_profile_id', 'filament_profile_name', 'filament_name', 'pressure_advance_k', 'calibration_index')))
+        self.report(vt_tray={'k': '0.044', 'cali_idx': 7})
+        self.report(vt_tray={'k': '', 'cali_idx': None})
+        self.assertIsNone(self.holder()['pressure_advance_k'])
+        self.assertIsNone(self.holder()['calibration_index'])
+        self.api.patch('/api/spools/' + first, headers=self.headers, json={'custom_name': 'my notes', 'remain_percent': 42})
+        other = self.replace(expected_tray_uuid=first).get_json()['tray_uuid']
+        self.report(vt_tray={'tray_type': 'PLA', 'tray_color': '000000FF', 'tray_info_idx': 'GFA00'})
+        self.replace(tray_uuid=first, expected_tray_uuid=other)
+        self.report(vt_tray={'k': 0.099, 'cali_idx': 4, 'tray_id_name': 'Other roll'})
+        live = self.holder()
+        self.assertEqual((False, 'GFA00', .099), tuple(live[k] for k in ('inventory_matches','filament_profile_id','pressure_advance_k')))
+        archived = self.api.get('/api/spools/' + first).get_json()
+        self.assertEqual(('custom-id', None, 'my notes', 42), tuple(archived[k] for k in (
+            'filament_profile_id','pressure_advance_k','custom_name','remain_percent')))
+
+    def test_named_calibration_applies_only_to_confirmed_holder(self):
+        self.tracker._calibrations = Mock()
+        self.tracker._calibrations.lookup.return_value = ('My 0.4 nozzle', .043)
+        self.report(vt_tray={'tray_type': 'PETG', 'tray_color': 'FFFFFFFF', 'tray_info_idx': 'GFG50',
+                             'k': .046, 'cali_idx': 0})
+        first = self.holder()['tray_uuid']
+        self.assertEqual(('My 0.4 nozzle', .043, .046), tuple(self.holder()[k] for k in (
+            'calibration_profile_name', 'calibration_profile_k', 'pressure_advance_k')))
+        self.tracker._calibrations.lookup.assert_called_with('GFG50', 0)
+        self.replace(expected_tray_uuid=first)
+        stored = self.api.get('/api/spools/' + first).get_json()
+        self.assertEqual((None, None, .046), tuple(stored[k] for k in (
+            'calibration_profile_name', 'calibration_profile_k', 'pressure_advance_k')))
 
 
 if __name__ == '__main__':

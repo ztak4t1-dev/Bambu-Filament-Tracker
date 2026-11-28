@@ -212,6 +212,13 @@ body {
     font-size: 0.85rem;
 }
 
+.spool-card-material,
+.spool-card-color,
+.modal-title,
+.detail-value {
+    overflow-wrap: anywhere;
+}
+
 .ams-tray-row {
     display: grid;
     grid-template-columns: repeat(4, 1fr);

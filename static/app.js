@@ -79,8 +79,34 @@ function materialBadgeClass(material) {
 }
 
 function spoolName(spool) {
-    if (spool.custom_name) return spool.custom_name;
-    return `${spool.material_type || 'Unknown'}`;
+    return spool.custom_name || spool.filament_name || spool.filament_profile_name ||
+        spool.filament_profile_id || spool.material_type || 'Unknown';
+}
+
+function presetSummary(spool, includeMaterial) {
+    const seen = new Set([spoolName(spool).toLowerCase()]);
+    const fields = [spool.filament_name, spool.filament_profile_name || spool.filament_profile_id,
+        spool.filament_profile_vendor, includeMaterial && spool.material_type];
+    return fields.filter(value => {
+        if (!value || seen.has(value.toLowerCase())) return false;
+        seen.add(value.toLowerCase());
+        return true;
+    });
+}
+
+function kValue(spool) {
+    if (Number.isFinite(spool.pressure_advance_k)) return spool.pressure_advance_k.toFixed(3);
+    if (Number.isFinite(spool.calibration_profile_k)) return `${spool.calibration_profile_k.toFixed(3)} (printer profile)`;
+    if (spool.calibration_index === -1 && Number.isFinite(spool.studio_default_k)) {
+        return `${spool.studio_default_k.toFixed(3)} (Studio default)`;
+    }
+    return null;
+}
+
+function mismatchedExternal(spool) {
+    const live = statusData.external_spool;
+    return spool.source === 'external' && live?.reported && live.inventory_matches === false &&
+        spool.tray_uuid && live.inventory_tray_uuid === spool.tray_uuid;
 }
 
 function colorLabel(hex) {
@@ -90,13 +116,15 @@ function colorLabel(hex) {
 }
 
 function spoolInUse(spool) {
-    if (!spool.is_active) return false;
+    if (!spool.is_active || mismatchedExternal(spool)) return false;
     if (spool.source === 'external') return trayNow === X1C_EXTERNAL_TRAY;
     return (spool.last_ams_unit || 0) * 4 + (spool.last_tray_slot || 0) === trayNow;
 }
 
 function spoolStatus(spool) {
     if (!spool.is_active) return 'Stored';
+    if (mismatchedExternal(spool)) return 'Tracked on holder · Printer setting differs';
+    if (spool.source === 'external' && spool.reported && !spool.tray_uuid) return 'Configured on printer';
     return spool.source === 'external' ? 'On external holder' : 'In AMS';
 }
 
@@ -192,6 +220,7 @@ async function loadAll() {
         renderAMS(spools);
         renderInventory(spools);
         renderAlertsPanel(alerts);
+        refreshOpenSpool(spools);
 
         // Sync threshold input (only if user isn't focused on it)
         const input = document.getElementById('threshold-input');
@@ -246,6 +275,33 @@ function renderHeader(status) {
 
 // ---- Render: AMS Active Spools ----
 
+function externalOnHolder(spools) {
+    const tracked = spools.find(s => s.source === 'external' && s.is_active);
+    const live = statusData.external_spool;
+    if (!live?.reported) return tracked || live;
+    if (live.inventory_matches && tracked && tracked.tray_uuid === live.tray_uuid) {
+        return mergePrinterSettings(tracked, live);
+    }
+    return { ...live, source: 'external', is_active: true };
+}
+
+function mergePrinterSettings(spool, live) {
+    const result = { ...spool, calibration_profile_name: live.calibration_profile_name ?? null,
+        calibration_profile_k: live.calibration_profile_k ?? null };
+    for (const key of ['material_type', 'color_hex', 'filament_name', 'sub_brand', 'filament_profile_id',
+        'filament_profile_name', 'filament_profile_vendor', 'pressure_advance_k', 'calibration_index', 'studio_default_k',
+        'nozzle_temp_min', 'nozzle_temp_max', 'bed_temp', 'diameter', 'drying_temp', 'drying_time']) {
+        if (Object.hasOwn(live, key)) result[key] = live[key];
+    }
+    return result;
+}
+
+function withPrinterSettings(spool) {
+    const live = statusData.external_spool;
+    return spool.source === 'external' && live?.reported && live.inventory_matches && live.tray_uuid === spool.tray_uuid
+        ? mergePrinterSettings(spool, live) : spool;
+}
+
 function renderAMS(spools) {
     const container = document.getElementById('ams-container');
     container.innerHTML = '';
@@ -283,14 +339,15 @@ function renderAMS(spools) {
         }
     });
 
-    const external = spools.find(s => s.source === 'external' && s.is_active) || statusData.external_spool;
+    const external = externalOnHolder(spools);
     const changeButton = document.createElement('button');
     changeButton.type = 'button';
     changeButton.className = 'change-spool-btn';
     changeButton.textContent = 'Change spool';
-    changeButton.onclick = () => openExternalChange(external?.tray_uuid || null);
+    changeButton.onclick = () => openExternalChange(statusData.external_spool?.inventory_tray_uuid || external?.tray_uuid || null);
     const row = addSpoolUnit(container, 'External spool', changeButton);
-    if (external && (external.tray_uuid || external.material_type || external.color_hex)) {
+    if (external && (external.tray_uuid || external.material_type || external.color_hex || external.filament_name ||
+        external.filament_profile_id || kValue(external) !== null || external.calibration_index != null)) {
         row.appendChild(createActiveCard({ ...external, source: 'external', is_active: true }));
     } else {
         row.appendChild(createEmptyCard(null, trayNow === X1C_EXTERNAL_TRAY));
@@ -325,11 +382,12 @@ function markInUse(card) {
 
 function createActiveCard(spool, slot) {
     const external = spool.source === 'external';
-    const card = document.createElement(spool.tray_uuid ? 'button' : 'div');
+    const canOpen = spool.tray_uuid || (external && spool.reported);
+    const card = document.createElement(canOpen ? 'button' : 'div');
     card.className = 'spool-card';
-    if (spool.tray_uuid) {
+    if (canOpen) {
         card.type = 'button';
-        card.onclick = () => openDetail(spool.tray_uuid);
+        card.onclick = spool.tray_uuid ? () => openDetail(spool.tray_uuid) : () => openExternalPrinterDetails(spool);
     } else {
         card.classList.add('untracked');
     }
@@ -346,13 +404,13 @@ function createActiveCard(spool, slot) {
 
     const mat = document.createElement('div');
     mat.className = 'spool-card-material';
-    const material = spool.material_type || 'Material not reported';
-    mat.textContent = spool.custom_name || material;
+    mat.textContent = spoolName(spool);
     card.appendChild(mat);
 
     const color = document.createElement('div');
     color.className = 'spool-card-color';
-    color.textContent = [spool.custom_name && material, colorLabel(spool.color_hex)].filter(Boolean).join(' · ');
+    const k = kValue(spool);
+    color.textContent = [...presetSummary(spool, true), colorLabel(spool.color_hex), k && `K ${k}`].filter(Boolean).join(' · ');
     card.appendChild(color);
     if (isNonRfid && !external) {
         const norfid = document.createElement('div');
@@ -422,7 +480,7 @@ function renderInventory(spools) {
         return;
     }
 
-    const sorted = sortSpools(spools, currentSort);
+    const sorted = sortSpools(spools.map(withPrinterSettings), currentSort);
 
     sorted.forEach(spool => {
         const card = document.createElement('div');
@@ -440,6 +498,21 @@ function renderInventory(spools) {
         name.className = 'inv-card-name';
         name.textContent = spoolName(spool);
         info.appendChild(name);
+        const k = kValue(spool);
+        const settings = [...presetSummary(spool, false), k && `K ${k}`].filter(Boolean);
+        if (settings.length) {
+            const profile = document.createElement('div');
+            profile.className = 'spool-card-color';
+            profile.textContent = settings.join(' · ');
+            info.appendChild(profile);
+        }
+        if (mismatchedExternal(spool)) {
+            const current = statusData.external_spool;
+            const liveLabel = document.createElement('div');
+            liveLabel.className = 'spool-card-color';
+            liveLabel.textContent = ['Printer now', spoolName(current), ...presetSummary(current, true), colorLabel(current.color_hex)].join(' · ');
+            info.appendChild(liveLabel);
+        }
 
         const meta = document.createElement('div');
         meta.className = 'inv-card-meta';
@@ -598,7 +671,7 @@ function openExternalChange(currentId) {
         for (const spool of sortSpools(stored, 'last_seen')) {
             const option = document.createElement('option');
             option.value = spool.tray_uuid;
-            option.textContent = [spool.custom_name, spool.material_type, colorLabel(spool.color_hex),
+            option.textContent = [spoolName(spool), ...presetSummary(spool, true), colorLabel(spool.color_hex),
                 timestampLabel(spool.last_seen), spool.tray_uuid.slice(-6)].filter(Boolean).join(' · ');
             group.appendChild(option);
         }
@@ -653,6 +726,29 @@ function closeModal() {
     document.getElementById('modal-overlay').classList.remove('open');
 }
 
+function openExternalPrinterDetails(spool) {
+    const modal = document.getElementById('modal-content');
+    modal.innerHTML = `<button type="button" class="modal-close" aria-label="Close">&times;</button>
+        <div id="modal-spool-info" data-live-external="true"></div>
+        <p class="field-hint">These are the settings reported by the printer for its external holder.</p>`;
+    modal.querySelector('.modal-close').onclick = closeModal;
+    document.getElementById('modal-overlay').classList.add('open');
+    renderSpoolInfo(spool);
+}
+
+function refreshOpenSpool(spools) {
+    const panel = document.querySelector('#modal-overlay.open #modal-spool-info');
+    if (!panel) return;
+    if (panel.dataset.liveExternal) {
+        const spool = externalOnHolder(spools);
+        if (spool) renderSpoolInfo({ ...spool, source: 'external', is_active: true });
+        else panel.textContent = 'External spool not reported';
+        return;
+    }
+    const spool = spools.find(s => s.tray_uuid === panel.dataset.trayUuid);
+    if (spool) renderSpoolInfo(withPrinterSettings(spool));
+}
+
 function positiveQuantity(value, unit) {
     return value > 0 ? quantity(value, unit) : 'Not reported';
 }
@@ -665,16 +761,37 @@ function nozzleRange(spool) {
     return 'Not reported';
 }
 
-function renderModal(spool) {
-    const modal = document.getElementById('modal-content');
+function profileDetails(spool) {
+    const calibration = spool.calibration_index;
+    let calibrationLabel = 'Not reported';
+    if (calibration === -1) calibrationLabel = 'Default';
+    if (Number.isInteger(calibration) && calibration >= 0) calibrationLabel = `Index ${calibration}`;
+    return [
+        ['Printer preset', spool.filament_profile_name || spool.filament_name || spool.filament_profile_id || 'Not reported'],
+        ['Preset ID', spool.filament_profile_id || 'Not reported'],
+        ['Manufacturer', spool.filament_profile_vendor || 'Not reported'],
+        ['Flow dynamics K', kValue(spool) ?? 'Not reported'],
+        ['Flow dynamics calibration', spool.calibration_profile_name || calibrationLabel],
+        ['Filament name', spool.filament_name || 'Not reported'],
+        ['Sub-brand', spool.sub_brand || 'Not reported'],
+    ];
+}
+
+function detailGrid(details) {
+    return `<div class="detail-grid">${details.map(([label, value]) =>
+        `<div class="detail-item"><div class="detail-label">${escapeHtml(label)}</div><div class="detail-value">${escapeHtml(value)}</div></div>`
+    ).join('')}</div>`;
+}
+
+function renderSpoolInfo(spool) {
+    const panel = document.getElementById('modal-spool-info');
     const external = spool.source === 'external';
     const location = external ? 'External spool holder' : `AMS ${(spool.last_ams_unit || 0) + 1}, Slot ${(spool.last_tray_slot || 0) + 1}`;
-    const events = external ? (spool.events || []) : [];
+    const live = mismatchedExternal(spool) ? statusData.external_spool : null;
     const details = [
         ['Remaining', weightSummary(spool)],
         ['Status', spoolStatus(spool) + (spoolInUse(spool) ? ' · In Use' : '')],
-        ['Filament name', spool.filament_name || 'Not reported'],
-        ['Sub-brand', spool.sub_brand || 'Not reported'],
+        ...profileDetails(spool),
         ['Nozzle Temp', nozzleRange(spool)],
         ['Bed Temp', positiveQuantity(spool.bed_temp, '°C')],
         ['Diameter', positiveQuantity(spool.diameter, 'mm')],
@@ -685,8 +802,7 @@ function renderModal(spool) {
         ['Last Seen', timestampLabel(spool.last_seen)],
     ];
 
-    modal.innerHTML = `
-        <button class="modal-close" id="modal-close-btn">&times;</button>
+    panel.innerHTML = `
         <div class="modal-header">
             <div id="modal-spool-icon"></div>
             <div>
@@ -695,9 +811,27 @@ function renderModal(spool) {
             </div>
         </div>
 
-        <div class="detail-grid">
-            ${details.map(([label, value]) => `<div class="detail-item"><div class="detail-label">${escapeHtml(label)}</div><div class="detail-value">${escapeHtml(value)}</div></div>`).join('')}
-        </div>
+        ${live ? `<h3 class="ams-unit-label">External holder · Printer settings</h3>
+            ${detailGrid([['Material', live.material_type || 'Not reported'], ['Color', colorLabel(live.color_hex)], ...profileDetails(live)])}
+            <h3 class="ams-unit-label">Tracked roll</h3>` : ''}
+        ${detailGrid(details)}`;
+    panel.querySelector('#modal-spool-icon').appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
+    const capacity = document.getElementById('edit-capacity');
+    if (capacity) {
+        capacity.placeholder = quantity(spool.reported_spool_weight, 'g', 'Unknown');
+        document.getElementById('printer-capacity').textContent = quantity(spool.reported_spool_weight, 'g');
+        document.getElementById('edit-percent').placeholder = quantity(spool.reported_remain_percent, '%', 'Unknown');
+        document.getElementById('printer-remaining').textContent = quantity(spool.reported_remain_percent, '%');
+    }
+}
+
+function renderModal(spool) {
+    const modal = document.getElementById('modal-content');
+    const external = spool.source === 'external';
+    const events = external ? (spool.events || []) : [];
+    modal.innerHTML = `
+        <button class="modal-close" aria-label="Close" id="modal-close-btn">&times;</button>
+        <div id="modal-spool-info" data-tray-uuid="${escapeHtml(spool.tray_uuid)}"></div>
 
         <div class="editable-field">
             <label for="edit-name">Custom Name</label>
@@ -705,13 +839,13 @@ function renderModal(spool) {
         </div>
         <div class="editable-field">
             <label for="edit-capacity">Full filament weight (g)</label>
-            <input type="number" id="edit-capacity" min="1" step="1" value="${escapeHtml(spool.manual_spool_weight ?? '')}" placeholder="${quantity(spool.reported_spool_weight, 'g', 'Unknown')}">
-            <span class="field-hint">Printer capacity: ${quantity(spool.reported_spool_weight, 'g')}. Leave blank to use the printer value.</span>
+            <input type="number" id="edit-capacity" min="1" step="1" value="${escapeHtml(spool.manual_spool_weight ?? '')}">
+            <span class="field-hint">Printer capacity: <span id="printer-capacity"></span>. Leave blank to use the printer value.</span>
         </div>
         <div class="editable-field">
             <label for="edit-percent">Remaining filament (%)</label>
-            <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.manual_remain_percent ?? '')}" placeholder="${quantity(spool.reported_remain_percent, '%', 'Unknown')}">
-            <span class="field-hint">Printer remaining: ${quantity(spool.reported_remain_percent, '%')}. Leave blank to follow the printer.</span>
+            <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.manual_remain_percent ?? '')}">
+            <span class="field-hint">Printer remaining: <span id="printer-remaining"></span>. Leave blank to follow the printer.</span>
         </div>
         <div class="editable-field">
             <label for="edit-offset">Weight Offset (grams)</label>
@@ -755,9 +889,7 @@ function renderModal(spool) {
     document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool));
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
-    const iconContainer = document.getElementById('modal-spool-icon');
-    iconContainer.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
-
+    renderSpoolInfo(withPrinterSettings(spool));
     renderUsageHistory(spool);
 }
 

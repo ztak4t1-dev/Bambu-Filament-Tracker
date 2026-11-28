@@ -37,6 +37,7 @@ from typing import Optional, Dict, Any, List
 
 from flask import Flask, render_template, jsonify, request
 from bambu_mqtt import tray_profile
+from filament_profiles import lookup_profile, studio_default_k
 import spool_print_usage
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class FilamentTracker:
                  low_alert_grams=150, low_alert_fcm=True, test_mode=False,
                  api_key=''):
         self.bridge = bridge
+        self._calibrations = getattr(bridge, 'calibration_profiles', None)
         self.port = port
         self.host = host
         self.low_alert_grams = low_alert_grams
@@ -67,6 +69,8 @@ class FilamentTracker:
         self._dismissed_alerts = set()
         self._ams_info: Dict[int, Dict] = {}  # per-unit: temp, humidity, tray_count
         self._tray_now: int = -1  # global tray index currently in use (-1 = none)
+        self._external_reported = False
+        self._live_external = {}
         self._db_lock = threading.Lock()
         self.db_path = TEST_DB_PATH if test_mode else DB_PATH
 
@@ -74,12 +78,14 @@ class FilamentTracker:
             self._cleanup_test_db()
 
         self._init_db()
+        with closing(self._get_conn()) as conn:
+            self._external_inventory_matched = self._external_matches(self._mounted_external(conn))
         self._app = self._create_flask_app()
         self._print_usage = spool_print_usage.PrintUsageRecorder(self._get_conn, self._db_lock)
         if bridge and hasattr(bridge, 'on_report'):
-            bridge.on_report(lambda report: self._print_usage.observe(report, self._tray_now))
+            bridge.on_report(lambda report: self._print_usage.observe(report, self._confirmed_feed()))
             if hasattr(bridge, 'on_connect'):
-                bridge.on_connect(self._print_usage.reset_connection)
+                bridge.on_connect(self._reset_connection)
         if bridge and hasattr(bridge, 'on_external_spool'):
             bridge.on_external_spool(self.update_external_spool)
 
@@ -146,6 +152,9 @@ class FilamentTracker:
                 "external_pending": "TEXT",
                 "manual_spool_weight": "INTEGER",
                 "manual_remain_percent": "INTEGER",
+                "filament_profile_id": "TEXT",
+                "pressure_advance_k": "REAL",
+                "calibration_index": "INTEGER",
             }
             existing = {row[1] for row in conn.execute("PRAGMA table_info(spools)")}
             for col, col_type in _MIGRATION_COLUMNS.items():
@@ -186,10 +195,31 @@ class FilamentTracker:
         return conn.execute("SELECT * FROM spools WHERE source = 'external' AND is_active = 1").fetchone()
 
     @staticmethod
+    def _profile_delta(previous, fields):
+        values = dict(fields)
+        previous = dict(previous) if previous is not None else {}
+        material_changed = ('material_type' in values and previous.get('material_type')
+                            and values['material_type'] != previous['material_type'])
+        preset_changed = ('filament_profile_id' in values and previous.get('filament_profile_id') is not None
+                          and values['filament_profile_id'] != previous.get('filament_profile_id'))
+        if material_changed or preset_changed:
+            if material_changed:
+                values.setdefault('filament_profile_id', None)
+            for key in ('filament_name', 'sub_brand', 'pressure_advance_k', 'calibration_index'):
+                values.setdefault(key, None)
+            for key in ('nozzle_temp_min', 'nozzle_temp_max', 'bed_temp', 'drying_temp', 'drying_time'):
+                values.setdefault(key, None)
+        elif ('calibration_index' in values and previous.get('calibration_index') is not None
+              and values['calibration_index'] != previous.get('calibration_index')):
+            values.setdefault('pressure_advance_k', None)
+        return values
+
+    @staticmethod
     def _update_reported_fields(conn, tray_uuid, fields):
         if not fields:
             return
-        values = dict(fields)
+        previous = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+        values = FilamentTracker._profile_delta(previous, fields)
         if values.pop('zero_without_weight', False):
             weight = conn.execute("SELECT spool_weight FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
             if weight and weight[0] > 0:
@@ -222,7 +252,7 @@ class FilamentTracker:
                 slot = 254
             elif current['last_ams_unit'] is not None and current['last_tray_slot'] is not None:
                 slot = current['last_ams_unit'] * 4 + current['last_tray_slot']
-            if self._tray_now == slot:
+            if self._confirmed_feed() == slot:
                 job = state.job_name or None
         # -1 represents unknown in older, NOT NULL history schemas.
         conn.execute("""INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams, job_name)
@@ -268,32 +298,57 @@ class FilamentTracker:
         with self._db_lock, closing(self._get_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             current = self._mounted_external(conn)
-            fields = ('material_type', 'color_hex')
+            identity = ('material_type', 'color_hex')
+            profile_id = 'filament_profile_id'
+            # Keep the printer's report independent of the locally selected inventory roll.
+            if changes is not None:
+                self._external_reported = True
+                live = self._live_external
+                preset_change = changes.get(profile_id) and changes[profile_id] != live.get(profile_id)
+                identity_change = any(changes.get(k) and live.get(k) and changes[k] != live[k] for k in identity)
+                if identity_change and not preset_change:
+                    live = {}
+                self._live_external = {**live, **self._profile_delta(live, changes)}
             changes = dict(changes or {})
-            cleared = all(key in changes and changes[key] is None for key in fields)
-            if cleared and not selected:
-                self._unmount_external(conn, current, now)
-                return
+            cleared = all(key in changes and changes[key] is None for key in identity)
+            if cleared:
+                self._live_external = {}
+                if not selected:
+                    self._external_inventory_matched = False
+                    self._unmount_external(conn, current, now)
+                    return
             if current is None:
-                if any(changes.get(key) for key in fields) or selected:
+                if any(changes.get(key) for key in identity) or selected:
+                    self._external_inventory_matched = True
                     self._mount_external(conn, None, changes, now)
                 return
 
             pending = json.loads(current['external_pending'] or '{}')
+            # Rows from the previous schema already store their predecessor's material/color.
+            # An archived roll stays separate from live settings until the printer matches it.
+            verifying = [key for key in pending if pending[key] != (current[key] or None)]
+            if verifying:
+                if not all(self._live_external.get(k) == current[k] if current[k] else
+                           self._live_external.get(k) and self._live_external[k] != pending[k] for k in verifying):
+                    self._external_inventory_matched = False
+                    return
+                for key in verifying:
+                    del pending[key]
+                changes = dict(self._live_external)
+            self._external_inventory_matched = True
+
+            # Explicitly registering a new roll accepts its next material and color updates.
             conflict = False
-            for key, value in list(changes.items()):
+            preset_change = changes.get(profile_id) and changes[profile_id] != current[profile_id]
+            for key in identity:
+                if key not in changes:
+                    continue
                 if key in pending:
-                    # Re-mounting a known roll can precede a printer setting change.
-                    # Ignore repeats of its predecessor's setting until the printer catches up.
-                    if pending[key] != (current[key] or None) and value == pending[key]:
-                        changes.pop(key)
-                    else:
-                        del pending[key]
-                elif key in fields and value and current[key] and value != current[key]:
-                    conflict = True
+                    del pending[key]
+                elif changes[key] and current[key] and changes[key] != current[key]:
+                    if key == 'color_hex' or not preset_change:
+                        conflict = True
             if conflict:
-                # A delta describing a different roll may include only one field.
-                # Wait for the other field; the old roll's color/type does not identify the new one.
                 self._mount_external(conn, current, changes, now)
                 return
             self._update_reported_fields(conn, current['tray_uuid'], changes)
@@ -301,6 +356,24 @@ class FilamentTracker:
                          (now, json.dumps(pending) if pending else None, current['tray_uuid']))
             if changes:
                 self._record_level(conn, current, self._mounted_external(conn), now)
+
+    def _external_matches(self, mounted):
+        if mounted is None:
+            return False
+        pending = json.loads(mounted['external_pending'] or '{}')
+        if any(pending[k] != (mounted[k] or None) for k in pending):
+            return False
+        return all(not self._live_external.get(k) or not mounted[k] or self._live_external[k] == mounted[k]
+                   for k in ('material_type', 'color_hex', 'filament_profile_id'))
+
+    def _confirmed_feed(self):
+        return -1 if self._tray_now == 254 and not self._external_inventory_matched else self._tray_now
+
+    def _reset_connection(self):
+        self._print_usage.reset_connection()
+        with self._db_lock:
+            self._external_reported = False
+            self._live_external = {}
 
     # =========================================================================
     # AMS Data Processing
@@ -331,7 +404,8 @@ class FilamentTracker:
                 if "humidity" in unit:
                     info["humidity_index"] = int(unit["humidity"] or 0)
                 if "tray" in unit:
-                    info["tray_count"] = len(unit["tray"])
+                    slot_count = max((int(tray.get('id', 0)) + 1 for tray in unit['tray']), default=0)
+                    info["tray_count"] = max(info["tray_count"], slot_count)
                 self._ams_info[uid] = info
 
             if not any('tray' in unit for unit in ams_units):
@@ -358,12 +432,28 @@ class FilamentTracker:
         tray_uuid = tray.get('tray_uuid') or ''
         has_rfid = bool(tray_uuid.strip('0'))
         if not has_rfid:
-            if 'tray_uuid' not in tray and current and len(tray) > 1 and 'tray_type' not in tray:
-                # Some deltas contain only a percentage or profile change.
+            profile = tray_profile(tray)
+            if current and 'tray_type' not in tray and (profile or set(tray) - {'id', 'tray_uuid', 'tag_uid'}):
+                # Untagged tray deltas can repeat the all-zero UUID alongside a new preset or K.
                 tray_uuid, has_rfid = current['tray_uuid'], bool(current['is_rfid'])
             elif tray.get('tray_type'):
                 color = tray.get('tray_color') or (current['color_hex'] if current else '')
-                tray_uuid = f"{SYNTHETIC_ID_PREFIX}{tray['tray_type']}_{color[:6].upper()}"
+                preset_change = profile.get('filament_profile_id') and current and profile['filament_profile_id'] != current['filament_profile_id']
+                if current and not current['is_rfid'] and current['color_hex'][:6] == color[:6].upper() and (
+                        current['material_type'] == tray['tray_type'] or preset_change):
+                    tray_uuid = current['tray_uuid']
+                else:
+                    tray_uuid = f"{SYNTHETIC_ID_PREFIX}{tray['tray_type']}_{color[:6].upper()}"
+                    remembered = conn.execute("""SELECT tray_uuid FROM spools WHERE source='ams' AND is_rfid=0
+                        AND is_active=0 AND last_ams_unit=? AND last_tray_slot=? AND material_type=?
+                        AND UPPER(SUBSTR(color_hex,1,6))=? ORDER BY last_seen DESC LIMIT 1""",
+                        (ams_id, tray_id, tray['tray_type'], color[:6].upper())).fetchone()
+                    occupied = conn.execute("""SELECT 1 FROM spools WHERE tray_uuid=? AND is_active=1
+                        AND (last_ams_unit!=? OR last_tray_slot!=?)""", (tray_uuid, ams_id, tray_id)).fetchone()
+                    if remembered:
+                        tray_uuid = remembered['tray_uuid']
+                    elif occupied:
+                        tray_uuid += f"__AMS{ams_id}_{tray_id}"
             else:
                 tray_uuid = ''
         if current and current['tray_uuid'] != tray_uuid:
@@ -655,8 +745,12 @@ class FilamentTracker:
                 pending = metadata if target is None else {
                     key: value for key, value in metadata.items() if value != (target[key] or None)
                 }
+                if target and current and target['filament_profile_id'] and current['filament_profile_id'] != target['filament_profile_id']:
+                    pending['filament_profile_id'] = current['filament_profile_id']
                 tracker._mount_external(conn, current, metadata, now, target=target, pending=pending)
-                return jsonify(tracker._spool_to_dict(tracker._mounted_external(conn)))
+                mounted = tracker._mounted_external(conn)
+                tracker._external_inventory_matched = tracker._external_matches(mounted)
+                return jsonify(tracker._spool_to_dict(mounted))
 
         @app.route('/api/spools/<tray_uuid>')
         def api_spool_detail(tray_uuid):
@@ -787,8 +881,18 @@ class FilamentTracker:
             status["tray_now"] = tracker._tray_now
             with tracker._db_lock, closing(tracker._get_conn()) as conn:
                 mounted = tracker._mounted_external(conn)
-                if mounted:
-                    status["external_spool"] = {key: mounted[key] or None for key in ('tray_uuid', 'material_type', 'color_hex')}
+                fields = ('material_type', 'color_hex', 'filament_name', 'sub_brand', 'filament_profile_id',
+                          'pressure_advance_k', 'calibration_index', 'diameter', 'nozzle_temp_min', 'nozzle_temp_max',
+                          'bed_temp', 'drying_temp', 'drying_time')
+                if mounted or self._live_external:
+                    source = self._live_external if self._external_reported else (dict(mounted) if mounted else {})
+                    matches = self._external_matches(mounted)
+                    held_id = mounted['tray_uuid'] if mounted else None
+                    observed = {key: source.get(key) for key in fields}
+                    observed.update(tray_uuid=held_id if matches else None, inventory_tray_uuid=held_id,
+                                    inventory_matches=matches, reported=self._external_reported)
+                    tracker._add_profile_labels(observed, self._external_reported)
+                    status['external_spool'] = observed
             return jsonify(status)
 
         @app.route('/api/alerts')
@@ -835,9 +939,20 @@ class FilamentTracker:
             sample['remaining_grams'] = None
         return sample
 
+    def _add_profile_labels(self, profile, mounted):
+        profile_id = profile['filament_profile_id']
+        profile['filament_profile_name'], profile['filament_profile_vendor'] = lookup_profile(profile_id)
+        profile['studio_default_k'] = studio_default_k(profile_id) if profile['calibration_index'] == -1 and profile['filament_profile_name'] else None
+        calibration = (None, None)
+        if mounted and self._calibrations is not None and profile_id and profile['calibration_index'] is not None and profile['calibration_index'] >= 0:
+            calibration = self._calibrations.lookup(profile_id, profile['calibration_index'])
+        profile['calibration_profile_name'], profile['calibration_profile_k'] = calibration
+
     def _spool_to_dict(self, row) -> dict:
         d = dict(row)
         d.pop('external_pending', None)
+        mounted = d['is_active'] and (d['source'] == 'ams' or self._external_matches(row))
+        self._add_profile_labels(d, mounted)
         for key in ('material_type', 'color_hex'):
             d[key] = d[key] or None
         d['reported_spool_weight'] = d['spool_weight'] or None

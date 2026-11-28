@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Optional, Callable, List
 
 import paho.mqtt.client as mqtt
+from filament_calibrations import CalibrationProfiles
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,34 @@ def tray_profile(tray, has_rfid=False):
                         ('tray_id_name', 'filament_name')]:
         if key in tray and isinstance(tray[key], str):
             fields[column] = tray[key].strip() or None
+    if 'tray_info_idx' in tray:
+        value = tray['tray_info_idx']
+        if value is None:
+            fields['filament_profile_id'] = None
+        elif isinstance(value, str) and (not value.strip() or value.strip().isprintable()):
+            fields['filament_profile_id'] = value.strip() or None
+    if 'k' in tray:
+        value = tray['k']
+        if value is None or isinstance(value, str) and not value.strip():
+            fields['pressure_advance_k'] = None
+        elif not isinstance(value, bool):
+            try:
+                k = float(value)
+                if math.isfinite(k) and k >= 0:
+                    fields['pressure_advance_k'] = k
+            except (TypeError, ValueError, OverflowError):
+                pass
+    if 'cali_idx' in tray:
+        value = tray['cali_idx']
+        if value is None or isinstance(value, str) and not value.strip():
+            fields['calibration_index'] = None
+        elif re.fullmatch(r'-?\d+', str(value).strip()):
+            try:
+                index = int(value)
+                if -1 <= index <= 2147483647:
+                    fields['calibration_index'] = index
+            except ValueError:
+                pass
     if 'tray_color' in tray:
         color = tray['tray_color']
         fields['color_hex'] = None
@@ -234,6 +263,7 @@ class BambuMQTTClient:
         self._mqtt_port = mqtt_port
         self._user_id = user_id
         self._access_token = access_token
+        self.calibration_profiles = CalibrationProfiles(self._request_calibration)
 
         # Callback lists
         self._on_print_update_cbs: List[Callable] = []
@@ -273,6 +303,7 @@ class BambuMQTTClient:
 
     def _handle_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code == 0 or str(reason_code) == "Success":
+            self.calibration_profiles.reset()
             logger.info("=" * 50)
             logger.info("Connected to Bambu MQTT successfully!")
             logger.info("=" * 50)
@@ -292,6 +323,7 @@ class BambuMQTTClient:
             logger.error(f"Bambu MQTT connection failed with code: {reason_code}")
 
     def _handle_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        self.calibration_profiles.reset()
         if reason_code != 0:
             logger.warning(f"Disconnected from Bambu MQTT (rc={reason_code}). Will reconnect...")
         for cb in self._on_disconnect_cbs:
@@ -321,6 +353,10 @@ class BambuMQTTClient:
 
             if "print" in payload:
                 print_data = payload["print"]
+                try:
+                    self.calibration_profiles.observe(print_data)
+                except Exception:
+                    logger.exception("Could not refresh calibration profiles")
                 external_changes = self.state.update_external_spool(print_data)
                 updated = self._parse_print_data(print_data)
 
@@ -452,6 +488,10 @@ class BambuMQTTClient:
               f"Nozzle: {self.state.nozzle_temp} C | "
               f"Bed: {self.state.bed_temp} C | "
               f"Chamber: {self.state.chamber_temp} C")
+
+    def _request_calibration(self, payload):
+        if self.mqtt_client:
+            self.mqtt_client.publish(f"device/{self.printer_serial}/request", json.dumps(payload))
 
     def request_push_all(self):
         """Request full state dump from printer."""
