@@ -3,6 +3,7 @@
 // =============================================================================
 
 const POLL_INTERVAL = 5000; // 5 seconds
+const X1C_EXTERNAL_TRAY = 254;
 const API_KEY = document.querySelector('meta[name="api-key"]')?.content || '';
 
 let spoolsData = [];
@@ -143,7 +144,7 @@ async function loadAll() {
         spoolsData = spools;
         statusData = status;
         amsInfo = status.ams_info || {};
-        trayNow = status.tray_now != null ? status.tray_now : -1;
+        trayNow = (status.connected || status.test_mode) ? (status.tray_now ?? -1) : -1;
         renderHeader(status);
         renderAMS(spools);
         renderInventory(spools);
@@ -207,10 +208,6 @@ function renderAMS(spools) {
     container.innerHTML = '';
 
     const active = spools.filter(s => s.is_active);
-    if (active.length === 0) {
-        container.innerHTML = '<p class="loading">No spools currently loaded in AMS</p>';
-        return;
-    }
 
     const units = {};
     active.forEach(s => {
@@ -249,19 +246,47 @@ function renderAMS(spools) {
             if (spool) {
                 row.appendChild(createActiveCard(spool, slot));
             } else {
-                row.appendChild(createEmptyCard(slot));
+                row.appendChild(createEmptyCard(slot, Number(unitId) * 4 + slot === trayNow));
             }
         }
 
         unitDiv.appendChild(row);
         container.appendChild(unitDiv);
     });
+    container.appendChild(createExternalCard(statusData.external_spool));
+}
+
+function markInUse(card) {
+    card.classList.add('printing');
+    const tag = document.createElement('span');
+    tag.className = 'in-use-tag';
+    tag.textContent = 'In Use';
+    card.appendChild(tag);
+}
+
+function createExternalCard(spool) {
+    const card = document.createElement('div');
+    card.className = 'external-spool';
+    const material = spool?.material_type || 'Material not reported';
+    const hex = spool?.color_hex;
+    const validColor = typeof hex === 'string' && /^(?:[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex);
+    let color = 'Color not reported';
+    if (validColor) {
+        const code = '#' + hex.toUpperCase();
+        const label = code.length === 9 && code.endsWith('FF') ? code.slice(0, 7) : code;
+        color = `<span class="color-swatch" style="background-color:${code}" aria-hidden="true"></span>${label}`;
+    }
+    card.innerHTML = `<h3 class="ams-unit-label">External spool</h3>
+        <span class="spool-card-material">${escapeHtml(material)}</span>
+        <span class="external-color">${color}</span>`;
+    if (trayNow === X1C_EXTERNAL_TRAY) markInUse(card);
+    return card;
 }
 
 function createActiveCard(spool, slot) {
     const card = document.createElement('div');
     const globalTray = (spool.last_ams_unit || 0) * 4 + slot;
-    card.className = 'spool-card' + (globalTray === trayNow ? ' printing' : '');
+    card.className = 'spool-card';
     card.onclick = () => openDetail(spool.tray_uuid);
 
     const badge = document.createElement('div');
@@ -310,17 +335,12 @@ function createActiveCard(spool, slot) {
         }
     }
 
-    if (globalTray === trayNow) {
-        const tag = document.createElement('div');
-        tag.className = 'in-use-tag';
-        tag.textContent = 'In Use';
-        card.appendChild(tag);
-    }
+    if (globalTray === trayNow) markInUse(card);
 
     return card;
 }
 
-function createEmptyCard(slot) {
+function createEmptyCard(slot, inUse) {
     const card = document.createElement('div');
     card.className = 'spool-card empty';
 
@@ -331,8 +351,9 @@ function createEmptyCard(slot) {
 
     const label = document.createElement('div');
     label.className = 'empty-label';
-    label.textContent = 'Empty';
+    label.textContent = inUse ? 'Material not reported' : 'Empty';
     card.appendChild(label);
+    if (inUse) markInUse(card);
 
     return card;
 }

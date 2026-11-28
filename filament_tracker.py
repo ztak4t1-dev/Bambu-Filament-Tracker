@@ -152,6 +152,12 @@ class FilamentTracker:
     def update_ams_data(self, ams_payload: dict):
         """Parse AMS data from MQTT and upsert into the database."""
         try:
+            # Selection updates also arrive without the inventory array.
+            if 'tray_now' in ams_payload:
+                try:
+                    self._tray_now = int(ams_payload['tray_now'])
+                except (TypeError, ValueError):
+                    self._tray_now = -1
             ams_units = ams_payload.get("ams", [])
             if not ams_units:
                 return
@@ -163,24 +169,23 @@ class FilamentTracker:
             if self.bridge and hasattr(self.bridge, 'state'):
                 job_name = self.bridge.state.job_name or ""
 
-            # Track which tray is currently printing
-            tray_now = ams_payload.get("tray_now", None)
-            if tray_now is not None:
-                self._tray_now = int(tray_now)
-
             # Capture per-unit environment data (temp, humidity, tray count)
             for unit in ams_units:
                 uid = int(unit.get("id", 0))
-                trays_list = unit.get("tray", [])
                 # humidity_raw = actual %, humidity = 1-5 index (inverted: 5=dry, 1=wet)
-                hum_raw = int(unit.get("humidity_raw", 0) or 0)
-                hum_idx = int(unit.get("humidity", 0) or 0)
-                self._ams_info[uid] = {
-                    "temp": float(unit.get("temp", 0) or 0),
-                    "humidity": hum_raw if hum_raw else None,
-                    "humidity_index": hum_idx,
-                    "tray_count": len(trays_list),
-                }
+                info = self._ams_info.get(uid, {"temp": 0, "humidity": None, "humidity_index": 0, "tray_count": 0}).copy()
+                if "temp" in unit:
+                    info["temp"] = float(unit["temp"] or 0)
+                if "humidity_raw" in unit:
+                    info["humidity"] = int(unit["humidity_raw"] or 0) or None
+                if "humidity" in unit:
+                    info["humidity_index"] = int(unit["humidity"] or 0)
+                if "tray" in unit:
+                    info["tray_count"] = len(unit["tray"])
+                self._ams_info[uid] = info
+
+            if not any('tray' in unit for unit in ams_units):
+                return  # Environment-only report; inventory is unchanged.
 
             with self._db_lock:
                 conn = self._get_conn()
@@ -642,6 +647,7 @@ class FilamentTracker:
                 "bed_temp": 0,
                 "test_mode": tracker.test_mode,
                 "ams_info": {},
+                "external_spool": None,
             }
             if tracker.test_mode:
                 status.update({
@@ -654,8 +660,11 @@ class FilamentTracker:
                 })
             elif tracker.bridge and hasattr(tracker.bridge, 'state'):
                 s = tracker.bridge.state
+                client = getattr(tracker.bridge, 'mqtt_client', None)
+                is_connected = getattr(client, 'is_connected', None)
                 status.update({
-                    "connected": tracker.bridge.mqtt_client is not None,
+                    "external_spool": getattr(s, 'external_spool', None),
+                    "connected": is_connected() if callable(is_connected) else client is not None,
                     "job_name": s.job_name,
                     "gcode_state": s.gcode_state,
                     "progress": s.progress,

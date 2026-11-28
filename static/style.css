@@ -198,6 +198,29 @@ body {
     margin-bottom: 10px;
 }
 
+.external-spool {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+}
+
+.external-spool .ams-unit-label {
+    margin-bottom: 0;
+}
+
+.external-color {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+}
+
 .ams-tray-row {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -238,6 +261,7 @@ body {
     transform: translateY(-2px);
 }
 
+.external-spool.printing,
 .spool-card.printing {
     border-color: var(--accent);
     box-shadow: 0 0 10px rgba(0, 174, 66, 0.3);

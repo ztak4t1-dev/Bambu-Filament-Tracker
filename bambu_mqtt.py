@@ -19,6 +19,7 @@ import json
 import ssl
 import time
 import logging
+import re
 from datetime import datetime
 from typing import Optional, Callable, List
 
@@ -147,6 +148,48 @@ class PrinterState:
         self.bed_temp: int = 0
         self.bed_target_temp: int = 0
         self.chamber_temp: int = 0
+        self.external_spool: Optional[dict] = None
+
+    def update_external_spool(self, report: dict):
+        """Merge X1C external-holder metadata, which can arrive without an AMS report."""
+        if 'vt_tray' not in report and 'vir_slot' not in report:
+            return
+
+        tray = report.get('vt_tray')  # Legacy single external holder
+        slots = report.get('vir_slot')
+        if isinstance(slots, list) and slots:
+            # Newer X1C firmware identifies its main holder as 255, even
+            # though the currently selected external feed is ams.tray_now=254.
+            main = next((s for s in slots if isinstance(s, dict) and str(s.get('id')) == '255'), None)
+            if main is None and len(slots) == 1 and isinstance(slots[0], dict):
+                main = slots[0]
+            if main is not None:
+                tray = {**(tray if isinstance(tray, dict) else {}), **main}
+            elif 'vt_tray' not in report:
+                return
+
+        if tray is None or tray == {}:
+            self.external_spool = None
+            return
+        if not isinstance(tray, dict):
+            return
+
+        # Missing fields in a delta retain their previous values. An explicit
+        # empty value or a full snapshot replaces the corresponding metadata.
+        previous = self.external_spool or {}
+        if str(report.get('msg')) == '0':
+            previous = {}
+        material = previous.get('material_type')
+        color = previous.get('color_hex')
+        if 'tray_type' in tray:
+            value = tray['tray_type']
+            material = (value.strip() or None) if isinstance(value, str) else None
+        if 'tray_color' in tray:
+            value = tray['tray_color']
+            color = None
+            if isinstance(value, str) and re.fullmatch(r'[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', value):
+                color = value.upper() if len(value) == 8 else value.upper() + 'FF'
+        self.external_spool = {'material_type': material, 'color_hex': color} if material or color else None
 
 
 class BambuMQTTClient:
@@ -243,6 +286,7 @@ class BambuMQTTClient:
 
             if "print" in payload:
                 print_data = payload["print"]
+                self.state.update_external_spool(print_data)
                 updated = self._parse_print_data(print_data)
 
                 # Fire AMS callbacks
