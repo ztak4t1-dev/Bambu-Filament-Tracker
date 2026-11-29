@@ -96,6 +96,7 @@ class ExternalInventoryTest(unittest.TestCase):
                 DROP INDEX mounted_external;
                 ALTER TABLE spools DROP COLUMN external_pending;
                 ALTER TABLE spools DROP COLUMN source;
+                ALTER TABLE spools DROP COLUMN manual_manufacturer;
                 DROP TABLE spool_mount_events;
                 INSERT INTO spools (tray_uuid, material_type, color_hex, spool_weight,
                                     first_seen, last_seen, custom_name, remain_percent)
@@ -107,9 +108,37 @@ class ExternalInventoryTest(unittest.TestCase):
         self.start_tracker()
         before = self.api.get('/api/spools/original').get_json()
         self.assertEqual(('ams', 'Keep me', 100), (before['source'], before['custom_name'], before['remaining_grams']))
+        self.assertIsNone(before['manual_manufacturer'])
         self.assertEqual(100, before['history'][0]['remaining_grams'])
         self.report(vt_tray={'tray_type': 'ASA', 'tray_color': '010101FF'})
         self.assertEqual(2, len(self.inventory()))
+
+    def test_manual_manufacturer_stays_with_the_inventory_roll(self):
+        self.report(vt_tray={'tray_type': 'PLA', 'tray_color': 'FFFFFFFF', 'tray_info_idx': 'GFL99'})
+        roll = self.holder()['tray_uuid']
+        route = '/api/spools/' + roll
+        def edit(payload):
+            return self.api.patch(route, json=payload, headers=self.headers)
+
+        lookup = 'manual_manufacturer'
+        self.assertEqual(403, self.api.patch(route, json={lookup: 'ELEGOO'}).status_code)
+        self.assertEqual('ELEGOO', edit({lookup: '  ELEGOO '}).get_json()[lookup])
+        for invalid in (17, [], 'x' * 81, 'A\x00B'):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(400, edit({lookup: invalid, 'notes': 'ignored'}).status_code)
+        self.assertIsNone(self.api.get(route).get_json()['notes'])
+        edit({'custom_name': 'My spool'})
+        self.report(vt_tray={'remain': '64'})
+        self.start_tracker()
+        self.assertEqual('ELEGOO', self.inventory()[0][lookup])
+        self.assertEqual('ELEGOO', self.api.get('/api/spools/active').get_json()[0][lookup])
+        self.assertIsNone(self.api.get(route).get_json()['filament_profile_vendor'])
+        other = self.replace(expected_tray_uuid=roll).get_json()
+        self.assertIsNone(other[lookup])
+        self.assertEqual('ELEGOO', self.replace(tray_uuid=roll, expected_tray_uuid=other['tray_uuid']).get_json()[lookup])
+        for blank in ('  ', None):
+            edit({lookup: 'eSUN'})
+            self.assertIsNone(edit({lookup: blank}).get_json()[lookup])
 
     def test_external_weight_offset_and_usage_samples(self):
         self.report(gcode_state='RUNNING', subtask_name='tray fixture', ams={'tray_now': '254'},

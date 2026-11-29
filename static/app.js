@@ -5,13 +5,7 @@
 const POLL_INTERVAL = 5000; // 5 seconds
 const X1C_EXTERNAL_TRAY = 254;
 const API_KEY = document.querySelector('meta[name="api-key"]')?.content || '';
-const BRAND_LOGOS = new Map([
-    ['bambu lab', { file: 'bambu-lab.svg', symbol: true }],
-    ['polymaker', { file: 'polymaker.png' }],
-    ['overture', { file: 'overture.png' }],
-    ['sunlu', { file: 'sunlu.png' }],
-    ['esun', { file: 'esun.png' }],
-]);
+const BRAND_LOGOS = new Map(BRAND_ARTWORK.map(brand => [brand.name.toLowerCase(), brand]));
 
 let spoolsData = [];
 let statusData = {};
@@ -93,7 +87,7 @@ function spoolName(spool) {
 function presetSummary(spool, includeMaterial, includeVendor = false) {
     const seen = new Set([spoolName(spool).toLowerCase()]);
     const fields = [spool.filament_name, spool.filament_profile_name || spool.filament_profile_id,
-        includeVendor && manufacturer(spool.filament_profile_vendor), includeMaterial && spool.material_type];
+        includeVendor && spoolBrand(spool), includeMaterial && spool.material_type];
     return fields.filter(value => {
         if (!value || seen.has(value.toLowerCase())) return false;
         seen.add(value.toLowerCase());
@@ -107,6 +101,25 @@ function manufacturer(vendor) {
     return /^(generic|unknown|not reported|n\/a)$/i.test(name) ? '' : name;
 }
 
+function printerBrand(spool) {
+    const vendor = manufacturer(spool.filament_profile_vendor);
+    // A Fiberon preset identifies the product brand within Polymaker's catalogue.
+    if (vendor.toLowerCase() === 'polymaker' && /^fiberon\b/i.test(spool.filament_profile_name || '')) return 'Fiberon';
+    if (vendor) return vendor;
+    for (const field of [spool.filament_name, spool.sub_brand, spool.filament_profile_name]) {
+        if (typeof field !== 'string') continue;
+        const name = field.trim().toLowerCase().replace(/[™®:/_-]+/g, ' ');
+        for (const [key, brand] of BRAND_LOGOS) {
+            if (name === key || name.startsWith(key + ' ')) return brand.name;
+        }
+    }
+    return '';
+}
+
+function spoolBrand(spool) {
+    return manufacturer(spool.manual_manufacturer) || printerBrand(spool);
+}
+
 function brandBadge(vendor) {
     const name = manufacturer(vendor);
     if (!name) return '';
@@ -114,7 +127,7 @@ function brandBadge(vendor) {
     const logo = BRAND_LOGOS.get(name.toLowerCase());
     if (!logo) return `<span class="brand-badge">${text}</span>`;
     const image = `<img src="/static/brands/${logo.file}" alt="${logo.symbol ? '' : text}">`;
-    return `<span class="brand-badge brand-logo" data-vendor="${escapeHtml(name.toLowerCase())}">${image}${logo.symbol ? text : ''}</span>`;
+    return `<span class="brand-badge brand-logo${logo.dark ? ' brand-dark' : ''}">${image}${logo.symbol ? text : ''}</span>`;
 }
 
 function mismatchedExternal(spool) {
@@ -424,7 +437,7 @@ function createActiveCard(spool, slot) {
     mat.className = 'spool-card-material';
     mat.textContent = spoolName(spool);
     card.appendChild(mat);
-    card.insertAdjacentHTML('beforeend', brandBadge(spool.filament_profile_vendor));
+    card.insertAdjacentHTML('beforeend', brandBadge(spoolBrand(spool)));
 
     const color = document.createElement('div');
     color.className = 'spool-card-color';
@@ -528,15 +541,13 @@ function renderInventory(spools) {
             const liveLabel = document.createElement('div');
             liveLabel.className = 'spool-card-color';
             liveLabel.textContent = ['Printer now', spoolName(current), ...presetSummary(current, true), colorLabel(current.color_hex)].join(' · ');
-            if (manufacturer(current.filament_profile_vendor)) {
-                liveLabel.insertAdjacentHTML('beforeend', ' ' + brandBadge(current.filament_profile_vendor));
-            }
+            liveLabel.insertAdjacentHTML('beforeend', ' ' + brandBadge(printerBrand(current)));
             info.appendChild(liveLabel);
         }
 
         const meta = document.createElement('div');
         meta.className = 'inv-card-meta';
-        meta.insertAdjacentHTML('beforeend', brandBadge(spool.filament_profile_vendor));
+        meta.insertAdjacentHTML('beforeend', brandBadge(spoolBrand(spool)));
 
         const matBadge = document.createElement('span');
         matBadge.className = 'material-badge ' + materialBadgeClass(spool.material_type);
@@ -790,7 +801,7 @@ function profileDetails(spool) {
     return [
         ['Printer preset', spool.filament_profile_name || spool.filament_name || spool.filament_profile_id || 'Not reported'],
         ['Preset ID', spool.filament_profile_id || 'Not reported'],
-        ['Manufacturer', manufacturer(spool.filament_profile_vendor)],
+        ['Manufacturer', spoolBrand(spool)],
         ['Flow dynamics calibration', spool.calibration_profile_name || calibrationLabel],
         ['Filament name', spool.filament_name || 'Not reported'],
         ['Sub-brand', spool.sub_brand || 'Not reported'],
@@ -836,6 +847,11 @@ function renderSpoolInfo(spool) {
             <h3 class="ams-unit-label">Tracked roll</h3>` : ''}
         ${detailGrid(details)}`;
     panel.querySelector('#modal-spool-icon').appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
+    const autoBrand = document.querySelector('#edit-manufacturer option[value=""]');
+    if (autoBrand) {
+        const automatic = printerBrand(spool);
+        autoBrand.textContent = automatic ? `Automatic (${automatic})` : 'Automatic (unknown)';
+    }
     const capacity = document.getElementById('edit-capacity');
     if (capacity) {
         capacity.placeholder = quantity(spool.reported_spool_weight, 'g', 'Unknown');
@@ -856,6 +872,10 @@ function renderModal(spool) {
         <div class="editable-field">
             <label for="edit-name">Custom Name</label>
             <input type="text" id="edit-name" value="${escapeHtml(spool.custom_name || '')}" placeholder="Give this spool a name...">
+        </div>
+        <div class="editable-field">
+            <label for="edit-manufacturer">Spool brand</label>
+            <select id="edit-manufacturer"><option value="">Automatic</option></select>
         </div>
         <div class="editable-field">
             <label for="edit-capacity">Full filament weight (g)</label>
@@ -909,6 +929,14 @@ function renderModal(spool) {
     document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool));
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
+    const brandSelect = document.getElementById('edit-manufacturer');
+    const brandNames = new Set(BRAND_ARTWORK.map(brand => brand.name));
+    if (spool.manual_manufacturer) brandNames.add(spool.manual_manufacturer);
+    for (const name of [...brandNames].sort((a, b) => a.localeCompare(b))) {
+        brandSelect.add(new Option(name, name));
+    }
+    brandSelect.value = spool.manual_manufacturer || '';
+
     renderSpoolInfo(withPrinterSettings(spool));
     renderUsageHistory(spool);
 }
@@ -933,8 +961,10 @@ async function saveSpool(spool) {
     if (saveButton.disabled) return;
     const payload = {};
     const name = document.getElementById('edit-name').value;
+    const selectedBrand = document.getElementById('edit-manufacturer').value || null;
     const notes = document.getElementById('edit-notes').value;
     if (name !== (spool.custom_name || '')) payload.custom_name = name;
+    if (selectedBrand !== (spool.manual_manufacturer ?? null)) payload.manual_manufacturer = selectedBrand;
     if (notes !== (spool.notes || '')) payload.notes = notes;
     for (const [id, key, previous, empty] of [
         ['edit-capacity', 'spool_weight', spool.manual_spool_weight ?? null, null],

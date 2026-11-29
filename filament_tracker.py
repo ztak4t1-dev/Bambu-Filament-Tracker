@@ -152,6 +152,7 @@ class FilamentTracker:
                 "external_pending": "TEXT",
                 "manual_spool_weight": "INTEGER",
                 "manual_remain_percent": "INTEGER",
+                "manual_manufacturer": "TEXT",
                 "filament_profile_id": "TEXT",
                 "pressure_advance_k": "REAL",
                 "calibration_index": "INTEGER",
@@ -796,6 +797,13 @@ class FilamentTracker:
             if not isinstance(data, dict):
                 return jsonify({"error": "Expected a JSON object"}), 400
             updates = {key: data[key] for key in ('custom_name', 'notes', 'weight_offset') if key in data}
+            if 'manual_manufacturer' in data:
+                name = data['manual_manufacturer']
+                if isinstance(name, str):
+                    name = name.strip() or None
+                if name is not None and (not isinstance(name, str) or len(name) > 80 or not name.isprintable()):
+                    return jsonify({"error": "Manufacturer must be printable text of at most 80 characters"}), 400
+                updates['manual_manufacturer'] = name
             for key, minimum, maximum in [('spool_weight', 1, 2147483647), ('remain_percent', 0, 100),
                                            ('weight_offset', -2147483647, 2147483647)]:
                 if key not in data:

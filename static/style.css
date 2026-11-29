@@ -230,7 +230,7 @@ body {
     border-color: #fff;
 }
 
-.brand-logo[data-vendor="overture"] {
+.brand-logo.brand-dark {
     background: #202124;
     border-color: #65717a;
 }
