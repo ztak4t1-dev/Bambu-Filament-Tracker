@@ -50,6 +50,7 @@ TEST_DB_PATH = os.path.join(_DATA_DIR, 'filament_tracker_test.db')
 
 # Prefix used for synthetic IDs (non-RFID spools)
 SYNTHETIC_ID_PREFIX = "NORFID_"
+DEFAULT_UNTAGGED_WEIGHT_G = 1000
 
 
 class FilamentTracker:
@@ -155,6 +156,7 @@ class FilamentTracker:
                 "manual_remain_percent": "INTEGER",
                 "external_used_mg": "INTEGER NOT NULL DEFAULT 0",
                 "external_baseline_at": "TEXT",
+                "external_weight_default": "INTEGER NOT NULL DEFAULT 0",
                 "manual_remaining_grams": "INTEGER",
                 "ams_baseline_at": "TEXT",
                 "ams_used_mg": "INTEGER NOT NULL DEFAULT 0",
@@ -299,14 +301,17 @@ class FilamentTracker:
                             WHERE tray_uuid = ?""", (now, pending_json, tray_uuid))
         else:
             tray_uuid = 'EXTERNAL_' + uuid.uuid4().hex
+            default_weight = not metadata.get('is_rfid')
             # Legacy spools tables require values for type, color and nominal weight.
             # Empty strings and zero represent unreported fields for this source.
             conn.execute("""INSERT INTO spools
                 (tray_uuid, source, material_type, color_hex, spool_weight, remain_percent, diameter,
-                 first_seen, last_seen, is_active, is_rfid, external_pending)
-                VALUES (?, 'external', ?, ?, 0, NULL, NULL, ?, ?, 1, 0, ?)""",
+                 first_seen, last_seen, is_active, is_rfid, external_pending, manual_spool_weight,
+                 manual_remain_percent, external_baseline_at, external_weight_default)
+                VALUES (?, 'external', ?, ?, 0, NULL, NULL, ?, ?, 1, ?, ?, ?, ?, ?, ?)""",
                 (tray_uuid, metadata.get('material_type') or '', metadata.get('color_hex') or '',
-                 now, now, pending_json))
+                 now, now, int(not default_weight), pending_json, DEFAULT_UNTAGGED_WEIGHT_G if default_weight else None,
+                 100 if default_weight else None, now if default_weight else None, int(default_weight)))
             self._update_reported_fields(conn, tray_uuid, metadata)
             self._record_level(conn, None, self._mounted_external(conn), now)
         conn.execute("INSERT INTO spool_mount_events (tray_uuid, event_type, timestamp) VALUES (?, 'mounted', ?)",
@@ -342,7 +347,7 @@ class FilamentTracker:
             if current is None:
                 if any(changes.get(key) for key in identity) or selected:
                     self._external_inventory_matched = True
-                    self._mount_external(conn, None, changes, now)
+                    self._mount_external(conn, None, self._live_external, now)
                 return
 
             pending = json.loads(current['external_pending'] or '{}')
@@ -373,6 +378,12 @@ class FilamentTracker:
             if conflict:
                 self._mount_external(conn, current, changes, now)
                 return
+            # A sparse first report can arrive before the tag. Retire only the automatic
+            # starting weight; a weight explicitly saved by the user remains authoritative.
+            if current['external_weight_default'] and changes.get('is_rfid'):
+                conn.execute("""UPDATE spools SET manual_spool_weight=NULL, manual_remain_percent=NULL,
+                                external_used_mg=0, external_baseline_at=NULL, external_weight_default=0
+                                WHERE tray_uuid=?""", (current['tray_uuid'],))
             self._update_reported_fields(conn, current['tray_uuid'], changes)
             conn.execute("UPDATE spools SET last_seen = ?, external_pending = ? WHERE tray_uuid = ?",
                          (now, json.dumps(pending) if pending else None, current['tray_uuid']))
@@ -550,13 +561,17 @@ class FilamentTracker:
         if not tray_uuid:
             return
         before = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+        # A new untagged roll starts full. Keep this estimate separate from printer readings
+        # and leave the saved weights untouched when an existing roll is seen again.
+        initial_weight = (None, None, None) if has_rfid else (DEFAULT_UNTAGGED_WEIGHT_G, 100, now)
         conn.execute("""INSERT INTO spools(tray_uuid, material_type, color_hex, spool_weight, remain_percent,
-                                         diameter, first_seen, last_seen, last_ams_unit, last_tray_slot, is_rfid)
-                        VALUES (?, '', '', 0, NULL, NULL, ?, ?, ?, ?, ?)
+                                         diameter, first_seen, last_seen, last_ams_unit, last_tray_slot, is_rfid,
+                                         manual_spool_weight, manual_remain_percent, ams_baseline_at)
+                        VALUES (?, '', '', 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(tray_uuid) DO UPDATE SET last_seen=excluded.last_seen,
                           last_ams_unit=excluded.last_ams_unit, last_tray_slot=excluded.last_tray_slot,
                           is_active=1, is_rfid=excluded.is_rfid""",
-                     (tray_uuid, now, now, ams_id, tray_id, int(has_rfid)))
+                     (tray_uuid, now, now, ams_id, tray_id, int(has_rfid), *initial_weight))
         profile = tray_profile(tray, has_rfid)
         if 'tag_uid' in tray:
             profile['tag_uid'] = tray['tag_uid']
@@ -566,14 +581,14 @@ class FilamentTracker:
         row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
         # A fresh, valid native level supersedes estimates when there is no user-entered baseline.
         # A repeated snapshot of the same level must not erase fractional usage between reports.
-        if not has_rfid and row['manual_remaining_grams'] is None:
+        if before is not None and not has_rfid and row['manual_remaining_grams'] is None:
             weight = row['manual_spool_weight'] or row['spool_weight']
-            old_weight = (before['manual_spool_weight'] or before['spool_weight']) if before else None
+            old_weight = before['manual_spool_weight'] or before['spool_weight']
             if (row['manual_remain_percent'] is not None and weight and weight != old_weight):
                 conn.execute("UPDATE spools SET ams_baseline_at=? WHERE tray_uuid=?", (now, tray_uuid))
                 row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
             elif (row['manual_remain_percent'] is None and weight and row['remain_percent'] is not None and
-                    (before is None or weight != old_weight or row['remain_percent'] != before['remain_percent'])):
+                    (weight != old_weight or row['remain_percent'] != before['remain_percent'])):
                 conn.execute("UPDATE spools SET ams_baseline_at=?, ams_used_mg=0 WHERE tray_uuid=?", (now, tray_uuid))
                 row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
         self._record_level(conn, before, row, now)
@@ -938,6 +953,8 @@ class FilamentTracker:
                     elif previous['manual_remaining_grams'] is None:
                         updates['ams_baseline_at'] = now
                 if previous['source'] == 'external' and updates.keys() & {'manual_remain_percent', 'manual_spool_weight', 'weight_offset'}:
+                    if updates.keys() & {'manual_remain_percent', 'manual_spool_weight'}:
+                        updates['external_weight_default'] = 0
                     updates['external_baseline_at'] = now
                     if 'manual_remain_percent' in updates:
                         updates['external_used_mg'] = 0
@@ -1078,6 +1095,7 @@ class FilamentTracker:
     def _spool_to_dict(self, row) -> dict:
         d = dict(row)
         d.pop('external_pending', None)
+        d.pop('external_weight_default', None)
         mounted = d['is_active'] and (d['source'] == 'ams' or self._external_matches(row))
         self._add_profile_labels(d, mounted)
         for key in ('material_type', 'color_hex'):

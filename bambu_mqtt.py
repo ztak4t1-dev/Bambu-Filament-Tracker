@@ -239,7 +239,11 @@ class PrinterState:
         # Missing fields in a delta retain their previous values. An explicit
         # empty value or a full snapshot replaces the corresponding metadata.
         changes = {'material_type': None, 'color_hex': None} if str(report.get('msg')) == '0' else {}
-        changes.update(tray_profile(tray))
+        has_rfid = any(isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{8,32}', value) and value.strip('0')
+                       for value in (tray.get('tag_uid'), tray.get('tray_uuid')))
+        changes.update(tray_profile(tray, has_rfid=has_rfid))
+        if has_rfid:
+            changes['is_rfid'] = 1
         previous = self.external_spool or {'material_type': None, 'color_hex': None}
         merged = {key: changes.get(key, previous.get(key)) for key in ('material_type', 'color_hex')}
         self.external_spool = merged if any(merged.values()) else None

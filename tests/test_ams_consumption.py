@@ -58,7 +58,7 @@ class AmsConsumptionTest(unittest.TestCase):
                 "finished_at": (self.origin + timedelta(minutes=end)).isoformat()}
 
     def test_same_color_multicolor_print_replay_and_reweigh(self):
-        self.patch(0, remaining_grams=100)
+        self.patch(0, remaining_grams=100, spool_weight=None)
         self.patch(5, remain_percent=80, spool_weight=500)
         self.at(2)
         for slot in (5, 0, 6, 5):
@@ -86,6 +86,10 @@ class AmsConsumptionTest(unittest.TestCase):
         self.assertEqual(400, self.patch(6, remaining_grams=200).status_code)
 
     def test_usage_without_known_level_and_delayed_print_survive_new_baseline(self):
+        # A legacy untagged roll or an explicitly cleared baseline remains unknown.
+        self.patch(0, remain_percent=None, spool_weight=None)
+        self.start_tracker()
+        self.inventory(0, tray_type="PLA", tray_color="333333FF")
         self.at(2)
         self.running(0, "1001")
         first = self.finish("1001", {0: 4}, 1, 5)
@@ -143,8 +147,9 @@ class AmsConsumptionTest(unittest.TestCase):
         self.assertEqual(0, self.tracker.apply_print_estimates([second]))
 
     def test_known_native_reading_supersedes_estimates_once_and_partial_manual_level_is_safe(self):
+        self.patch(0, remain_percent=None, spool_weight=None)
         self.inventory(0, tray_type="PLA", tray_color="333333FF", remain=25, tray_weight=1000)
-        self.patch(5, remain_percent=30)  # capacity still unknown
+        self.patch(5, remain_percent=30, spool_weight=None)
         self.at(2)
         self.running(0, "1001")
         self.running(5, "1001")
@@ -164,3 +169,45 @@ class AmsConsumptionTest(unittest.TestCase):
         self.assertEqual(0, self.detail(0)["print_usage"][0]["estimate_debited"])
         self.patch(5, spool_weight=1000)
         self.assertEqual(300, self.detail(5)["remaining_grams"])
+
+    def test_new_untagged_rolls_start_full_once_and_debit_the_selected_slot(self):
+        for slot in (0, 5):
+            roll = self.detail(slot)
+            self.assertEqual((1000, 100, 1000), (roll["spool_weight"], roll["remain_percent"], roll["remaining_grams"]))
+            self.assertIsNone(roll["reported_spool_weight"])
+            self.assertIsNone(roll["reported_remain_percent"])
+            self.assertIsNone(roll["manual_remaining_grams"])  # No scale measurement was taken.
+            self.assertEqual([1000], [entry["remaining_grams"] for entry in roll["history"]])
+        tagged = self.detail(6)
+        self.assertEqual((None, None, 600),
+                         (tagged["manual_spool_weight"], tagged["manual_remain_percent"], tagged["remaining_grams"]))
+        self.at(2)
+        self.running(0, "1001")
+        job = self.finish("1001", {0: 7.4}, 1, 5)
+        self.assertEqual(1, self.tracker.apply_print_estimates([job]))
+        baseline = self.detail(0)["baseline_at"]
+        self.start_tracker()
+        self.at(6)
+        self.inventory(0)
+        self.inventory(0, tray_type="PLA", tray_color="333333FF", tray_uuid="00000000", tag_uid="0000")
+        self.assertEqual((baseline, 993), (self.detail(0)["baseline_at"], self.detail(0)["remaining_grams"]))
+        self.assertEqual(1000, self.detail(5)["remaining_grams"])
+        self.patch(5, spool_weight=750)
+        self.assertEqual(750, self.detail(5)["remaining_grams"])
+        self.inventory(5, tray_type="PETG", tray_color="BB1100FF")
+        replacement = next(roll for roll in self.api.get("/api/spools/active").get_json()
+                           if (roll["last_ams_unit"], roll["last_tray_slot"]) == (1, 1))
+        self.assertNotEqual(self.ids[5], replacement["tray_uuid"])
+        self.assertEqual(1000, replacement["remaining_grams"])
+
+    def test_partial_reports_and_late_rfid_do_not_seed_tagged_spools(self):
+        self.inventory(3, tray_info_idx="GFA00")
+        self.inventory(3, tray_uuid="00000000")
+        self.assertEqual(3, len(self.api.get("/api/spools").get_json()))
+        self.inventory(3, tray_type="PLA", tray_color="AA4400FF")
+        self.inventory(3, tray_uuid="FEDCBA", tray_type="PLA", tray_color="AA4400FF")
+        tagged = self.api.get("/api/spools/FEDCBA").get_json()
+        self.assertEqual((1, None, None, None), (tagged["is_rfid"], tagged["manual_spool_weight"],
+                                                tagged["manual_remain_percent"], tagged["remaining_grams"]))
+        self.inventory(3, remain=25, tray_weight=750)
+        self.assertEqual(187, self.api.get("/api/spools/FEDCBA").get_json()["remaining_grams"])

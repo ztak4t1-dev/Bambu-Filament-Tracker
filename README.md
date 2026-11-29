@@ -25,8 +25,10 @@ Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder 
 | Feed | How to set the starting weight | What happens after a print |
 | --- | --- | --- |
 | AMS with RFID | The tracker reads the printer's reported remaining percentage and capacity. | The dashboard follows the printer's readings. |
-| AMS without RFID | Enter the net weight in **Weighed remaining filament (g)**. Full capacity is optional. | Each observed slot receives its own estimated usage. A multicolor job can reduce two rolls by different amounts. Until a starting weight is known, the tracker can still record usage in that roll's history. |
-| External holder | Set **Remaining filament at last adjustment (%)** and supply **Full filament weight (g)** if the capacity is unknown. | A completed external-only print reduces the remaining weight when the same roll was mounted throughout the job. |
+| AMS without RFID | A newly registered roll starts full at **1,000 g**. Set **Full filament weight (g)** for a smaller roll, or **Weighed remaining filament (g)** for a partly used one. | Each observed slot receives its own estimated usage. A multicolor job can reduce two rolls by different amounts. |
+| External holder | A newly registered untagged roll also starts at **1,000 g (100%)**. Adjust **Full filament weight (g)** and **Remaining filament at last adjustment (%)** for the roll you mount. | A completed external-only print reduces the remaining weight when the same roll was mounted throughout the job. |
+
+The 1,000 g starting value is an estimate of the filament alone. Existing inventory retains its saved levels, including unknown values. Reconnecting or remounting a recognized roll preserves its remaining weight. When replacing an untagged AMS roll with an identical one in the same slot, enter the new roll's starting weight in its details.
 
 Remaining weight is displayed to the nearest gram. For example, starting at 100 g and using an estimated 0.98 g leaves **99 g** on screen. The tracker checks the cloud record against the feeds it observed and counts each matched estimate once. Reweighing a roll sets a new starting point for subsequent prints.
 

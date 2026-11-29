@@ -605,7 +605,7 @@ function openExternalChange(currentId) {
             <div class="editable-field">
                 <label for="external-roll">Roll on the external holder</label>
                 <select id="external-roll"><option value="">New roll</option></select>
-                <span class="field-hint">Choose New roll for a fresh spool, including one of the same material and color.</span>
+                <span class="field-hint">Choose New roll for a fresh spool, even if its material and color match. A new untagged roll starts at 1,000 g.</span>
             </div>
             <div class="modal-actions">
                 <button class="save-btn" type="submit">Load this roll</button>
@@ -802,7 +802,8 @@ function renderModal(spool) {
         <div class="editable-field">
             <label for="edit-capacity">Full filament weight (g)</label>
             <input type="number" id="edit-capacity" min="1" step="1" value="${escapeHtml(spool.manual_spool_weight ?? '')}">
-            <span class="field-hint">Printer capacity: <span id="printer-capacity"></span>. Leave blank to use the printer value.</span>
+            <span class="field-hint">Printer capacity: <span id="printer-capacity"></span>.
+                ${spool.is_rfid === 0 ? 'New untagged rolls start at 1,000 g and 100%. For a smaller roll, enter its full filament weight here.' : 'Leave blank to use the printer value.'}</span>
         </div>
         ${untagged ? `<div class="editable-field">
             <label for="edit-grams">Weighed remaining filament (g)</label>

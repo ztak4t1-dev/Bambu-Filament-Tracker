@@ -43,6 +43,15 @@ class ExternalConsumptionTest(unittest.TestCase):
     def detail(self):
         return self.api.get(self.route).get_json()
 
+    def test_new_default_counts_down_without_a_manual_weighing(self):
+        new = self.api.post('/api/external-spool/replace', json={'expected_tray_uuid': self.uid}).get_json()
+        self.uid, self.route = new['tray_uuid'], '/api/spools/' + new['tray_uuid']
+        job = dict(self.add_job(start=datetime.now(timezone.utc) + timedelta(minutes=2)), grams=.98)
+        self.assertTrue(self.tracker.has_pending_external_prints())
+        self.assertEqual(1, self.tracker.apply_external_print_estimates([job]))
+        self.assertEqual(999, self.detail()['remaining_grams'])
+        self.assertEqual(0, self.tracker.apply_external_print_estimates([job]))
+
     def test_fractional_estimates_are_durable_and_concurrent_requests_debit_once(self):
         job = self.add_job()
         self.assertTrue(self.tracker.has_pending_external_prints())

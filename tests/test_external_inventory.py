@@ -85,10 +85,43 @@ class ExternalInventoryTest(unittest.TestCase):
         detail = self.api.get(route).get_json()
         self.assertEqual(['mounted', 'unmounted', 'mounted'], [entry['event_type'] for entry in detail['events']])
         self.assertEqual(('Test roll', 'dry', 60), (detail['custom_name'], detail['notes'], detail['remain_percent']))
-        self.assertIsNone(detail['remaining_grams'])
-        self.assertEqual(60, detail['history'][0]['remain_percent'])
-        self.assertIsNone(detail['history'][0]['remaining_grams'])
+        self.assertEqual(600, detail['remaining_grams'])
+        self.assertEqual([(100, 1000), (60, 600)],
+                         [(h['remain_percent'], h['remaining_grams']) for h in detail['history']])
         self.assertEqual(2, len(self.inventory()))
+
+    def test_new_external_roll_starts_full_and_stored_unknown_or_empty_roll_is_preserved(self):
+        self.report(vt_tray={'tray_type': 'PLA', 'tag_uid': '0000000000000000', 'remain': 0, 'tray_weight': 0})
+        initial = self.inventory()[0]
+        self.assertEqual((1000, 100, 1000), (initial['spool_weight'], initial['remain_percent'], initial['remaining_grams']))
+        first = initial['tray_uuid']
+        self.api.patch('/api/spools/' + first, json={'remain_percent': 0}, headers=self.headers)
+        second = self.replace(expected_tray_uuid=first).get_json()
+        self.assertEqual(1000, second['remaining_grams'])
+        self.assertNotEqual(first, second['tray_uuid'])
+        # An existing roll with no weight should also survive a restart and remount.
+        self.api.patch('/api/spools/' + second['tray_uuid'], json={'remain_percent': None, 'spool_weight': None}, headers=self.headers)
+        self.start_tracker()
+        self.assertEqual(0, self.replace(tray_uuid=first).get_json()['remaining_grams'])
+        self.assertIsNone(self.replace(tray_uuid=second['tray_uuid']).get_json()['remaining_grams'])
+        self.report(vt_tray={'tray_type': 'PLA'})
+        self.assertIsNone(self.api.get('/api/spools/' + second['tray_uuid']).get_json()['remaining_grams'])
+
+    def test_tagged_external_reports_supersede_only_the_automatic_default(self):
+        tagged = {'tray_type': 'PETG', 'tag_uid': '0011223344556677', 'tray_weight': '750', 'remain': '20'}
+        self.report(vt_tray=tagged)
+        def active():
+            return self.api.get('/api/spools/active').get_json()[0]
+        original = active()
+        self.assertEqual((1, 150, None), (original['is_rfid'], original['remaining_grams'], original['manual_remain_percent']))
+        self.replace(expected_tray_uuid=original['tray_uuid'])
+        self.assertEqual(1000, active()['remaining_grams'])
+        self.report(vir_slot=[dict(tagged, id='255')])
+        self.assertEqual((1, 150), (active()['is_rfid'], active()['remaining_grams']))
+        another = self.replace().get_json()
+        self.api.patch('/api/spools/' + another['tray_uuid'], json={'remain_percent': 100, 'spool_weight': 1000}, headers=self.headers)
+        self.report(vt_tray=tagged)
+        self.assertEqual((1, 1000), (active()['is_rfid'], active()['remaining_grams']))
 
     def test_upgrade_old_database(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
@@ -147,21 +180,21 @@ class ExternalInventoryTest(unittest.TestCase):
         route = '/api/spools/' + self.holder()['tray_uuid']
         get = lambda: self.api.get(route).get_json()
         edit = lambda data: self.api.patch(route, headers=self.headers, json=data)
-        self.assertEqual((None, None, [], 1.75, 240, None),
-                         tuple(get()[k] for k in ('remain_percent', 'remaining_grams', 'history', 'diameter', 'nozzle_temp_min', 'bed_temp')))
+        self.assertEqual((100, 1000, 1.75, 240, None),
+                         tuple(get()[k] for k in ('remain_percent', 'remaining_grams', 'diameter', 'nozzle_temp_min', 'bed_temp')))
         self.report(vt_tray={'remain': 0})
-        self.assertEqual([], get()['history'])
+        self.assertEqual([1000], [h['remaining_grams'] for h in get()['history']])
         edit({'remain_percent': 64})
         edit({'spool_weight': 500})
         edit({'weight_offset': -20})
         edit({'custom_name': 'no duplicate', 'weight_offset': -20, 'remain_percent': 64})
-        self.assertEqual([(64, None), (64, 320), (60, 300)],
+        self.assertEqual([(100, 1000), (64, 640), (64, 320), (60, 300)],
                          [(h['remain_percent'], h['remaining_grams']) for h in get()['history']])
         self.assertTrue(all(h['job_name'] == 'tray fixture' for h in get()['history']))
         self.report(vt_tray={'tray_weight': '600', 'remain': '55', 'nozzle_temp_min': '245'})
         self.start_tracker()
         level = get()
-        self.assertEqual((3, 55, 64, 245), (len(level['history']), level['reported_remain_percent'],
+        self.assertEqual((4, 55, 64, 245), (len(level['history']), level['reported_remain_percent'],
                                             level['raw_remain_percent'], level['nozzle_temp_min']))
         edit({'spool_weight': None, 'remain_percent': None, 'weight_offset': 0})
         self.assertEqual((55, 330), (get()['remain_percent'], get()['remaining_grams']))
@@ -177,12 +210,12 @@ class ExternalInventoryTest(unittest.TestCase):
             self.report(ams={'tray_now': '0', 'ams': [{'id': '0', 'tray': [dict(tray, id='0')]}]})
         send({'tray_type': 'PLA', 'tray_color': 'AB1234FF', 'remain': -1})
         route = '/api/spools/' + self.inventory()[0]['tray_uuid']
-        self.assertIsNone(self.inventory()[0]['remaining_grams'])
+        self.assertEqual(1000, self.inventory()[0]['remaining_grams'])
         self.api.patch(route, headers=self.headers, json={'spool_weight': 1000, 'remain_percent': 10})
         send({'tray_weight': '500', 'remain': 50})
         level = self.inventory()[0]
         self.assertEqual((500, 50, 100), (level['reported_spool_weight'], level['reported_remain_percent'], level['remaining_grams']))
-        self.assertEqual(1, len(self.api.get(route + '/history').get_json()))
+        self.assertEqual([1000, 100], [entry['remaining_grams'] for entry in self.api.get(route + '/history').get_json()])
         self.api.patch(route, headers=self.headers, json={'spool_weight': None, 'remain_percent': None})
         self.assertEqual(250, self.inventory()[0]['remaining_grams'])
 
