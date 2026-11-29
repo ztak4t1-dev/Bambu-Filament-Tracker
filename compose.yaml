@@ -1,0 +1,15 @@
+services:
+  filament-tracker:
+    build: .
+    image: filament-tracker:local
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${FILAMENT_TRACKER_HOST_PORT:-5000}:5000"
+    volumes:
+      - ./config:/app/config:ro
+      - filament-tracker-db:/app/data
+
+volumes:
+  filament-tracker-db:
+    name: filament-tracker-db
