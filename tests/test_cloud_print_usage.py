@@ -1,6 +1,6 @@
 import unittest
 
-from cloud_print_usage import external_estimates
+from cloud_print_usage import external_estimates, print_estimates
 
 
 class CloudTaskTest(unittest.TestCase):
@@ -23,3 +23,69 @@ class CloudTaskTest(unittest.TestCase):
                        {"amsDetailMapping": [{"ams": 1}]}, {"weight": float("nan")}, {"weight": -2}):
             with self.subTest(fields=fields):
                 self.assertEqual(list(external_estimates([{**self.task, **fields}], "printer")), [])
+
+    def ams_rows(self, mappings, details, **fields):
+        task = {**self.task, "useAms": True, "weight": 10, "amsMapping": mappings,
+                "amsDetailMapping": details, **fields}
+        return list(print_estimates([task], "printer"))
+
+    def test_per_physical_tray_grams_including_multiple_rows_for_one_tray(self):
+        # Cloud's flat 'ams' wins over placeholder amsId/slotId. Mapping
+        # indexes are slicer filaments, not physical slots or details indices.
+        rows = self.ams_rows([5, -1, 0, 5], [
+            {"ams": "0", "weight": 0.75},
+            {"ams": 5, "amsId": 0, "slotId": 0, "weight": 8},
+            {"ams": 5, "weight": 1.25},
+        ])
+        self.assertEqual(rows, [{"task_id": 101, "title": "Clip", "ams_grams": {0: 0.75, 5: 9.25},
+                                 "started_at": self.task["startTime"], "finished_at": self.task["endTime"]}])
+
+    def test_x1c_multicolor_cloud_weights_stay_with_the_reported_tray(self):
+        for total, slot_4, slot_1 in [(49.43, 1.21, 48.22), (13.68, 7.09, 6.59)]:
+            with self.subTest(total=total):
+                row, = self.ams_rows([3, 0], [{"ams": 3, "weight": slot_4}, {"ams": 0, "weight": slot_1}],
+                                     weight=total)
+                self.assertEqual(row["ams_grams"], {3: slot_4, 0: slot_1})
+
+    def test_x1c_ams_enabled_with_two_explicit_external_mappings(self):
+        row, = self.ams_rows([255], [{"ams": 255, "weight": 58.3}], weight=58.3)
+        self.assertEqual(row["grams"], 58.3)
+        self.assertNotIn("ams_grams", row)
+        for mappings, details in [([255], []), ([255], [{"ams": 0}]), ([255, 0], [{"ams": 255}]),
+                                  ([-1], [{"ams": 255}]), ([255], [{"ams": 255}, {"ams": 1}])]:
+            with self.subTest(mappings=mappings, details=details):
+                self.assertEqual(self.ams_rows(mappings, details), [])
+
+    def test_tray_weight_never_allocates_unattributed_job_weight(self):
+        rows = self.ams_rows(None, [{"ams": 3, "weight": 1}, {"ams": 5, "weight": 0}])
+        self.assertEqual(rows[0]["ams_grams"], {3: 1})
+        self.assertNotIn("single_slot_fallback", rows[0])
+
+    def test_total_weight_fallback_requires_single_physical_tray(self):
+        for mappings, details in [([-1, "3", 3], []), (None, [{"ams": 3}])]:
+            with self.subTest(mappings=mappings, details=details):
+                result, = self.ams_rows(mappings, details)
+                self.assertEqual(result["ams_grams"], {3: 10})
+                self.assertIs(result["single_slot_fallback"], True)
+
+    def test_rejects_ambiguous_slot_and_incomplete_or_invalid_usage(self):
+        for mappings, details in [
+            ([-1, 1, 2], []), ([], []), ([0, 255], []),
+            ([0], [{"ams": 255, "amsId": 0, "slotId": 0, "weight": 10}]),
+            ([0], [{"ams": 1, "weight": 10}]),
+            ([0, 1], [{"ams": 0, "weight": 1}, {"ams": 1}]),
+            ([0], [{"ams": 0, "weight": 0}]), ([0], [{"ams": 0, "weight": 11}]),
+            ([0], [{"ams": 0, "weight": 12}, {"ams": 0}]),
+            ([True], []), ([0], [{"ams": False, "weight": 3}]),
+            ([0], [{"amsId": 0, "slotId": 0, "weight": 10}]),
+            ([16], []), ([0], [{"ams": 0, "weight": float("inf")}]),
+            ([0], [{"ams": 0, "weight": -1}]), ({}, []), ([], {}),
+        ]:
+            with self.subTest(mappings=mappings, details=details):
+                self.assertEqual(self.ams_rows(mappings, details), [])
+
+    def test_ams_estimate_needs_finished_unmodified_job_on_this_printer(self):
+        for fields in [{"deviceId": "another"}, {"status": 3}, {"skipObjects": [2]},
+                       {"repetitions": 3}, {"useAms": None}, {"useAms": False}]:
+            with self.subTest(fields=fields):
+                self.assertEqual(self.ams_rows([2], [{"ams": 2, "weight": 10}], **fields), [])

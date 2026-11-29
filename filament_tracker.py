@@ -155,6 +155,9 @@ class FilamentTracker:
                 "manual_remain_percent": "INTEGER",
                 "external_used_mg": "INTEGER NOT NULL DEFAULT 0",
                 "external_baseline_at": "TEXT",
+                "manual_remaining_grams": "INTEGER",
+                "ams_baseline_at": "TEXT",
+                "ams_used_mg": "INTEGER NOT NULL DEFAULT 0",
                 "manual_manufacturer": "TEXT",
                 "filament_profile_id": "TEXT",
                 "pressure_advance_k": "REAL",
@@ -186,6 +189,12 @@ class FilamentTracker:
                                 (SELECT MAX(timestamp) FROM usage_history h WHERE h.tray_uuid = spools.tray_uuid
                                  AND h.is_placeholder = 0), ?) WHERE source = 'external'
                                 AND manual_remain_percent IS NOT NULL""", (now,))
+            if 'ams_baseline_at' not in existing:
+                # Older AMS records never recorded physical slot occupancy across a print.
+                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                conn.execute("""UPDATE spools SET ams_baseline_at=?
+                                WHERE source='ams' AND is_rfid=0 AND (manual_remain_percent IS NOT NULL OR
+                                (remain_percent>0 AND COALESCE(manual_spool_weight,spool_weight,0)>0))""", (now,))
             spool_print_usage.install(conn)
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -250,7 +259,7 @@ class FilamentTracker:
         """Record one effective level reading per change within the inventory transaction."""
         current = self._spool_to_dict(after)
         percent, grams = current['remain_percent'], current['remaining_grams']
-        if percent is None:
+        if percent is None and grams is None:
             return
         if before is not None:
             previous = self._spool_to_dict(before)
@@ -269,7 +278,8 @@ class FilamentTracker:
         # -1 represents unknown in older, NOT NULL history schemas.
         conn.execute("""INSERT INTO usage_history (tray_uuid, timestamp, remain_percent, remaining_grams, job_name)
                         VALUES (?, ?, ?, ?, ?)""",
-                     (current['tray_uuid'], now, percent, grams if grams is not None else -1, job))
+                     (current['tray_uuid'], now, percent if percent is not None else -1,
+                      grams if grams is not None else -1, job))
 
     @staticmethod
     def _unmount_external(conn, row, now):
@@ -385,21 +395,36 @@ class FilamentTracker:
         with self._db_lock, closing(self._get_conn()) as conn:
             return spool_print_usage.has_pending_external(conn)
 
+    def has_pending_prints(self):
+        with self._db_lock, closing(self._get_conn()) as conn:
+            return spool_print_usage.has_pending_external(conn) or spool_print_usage.has_pending_ams(conn)
+
     def apply_external_print_estimates(self, tasks):
-        """Apply completed, printer-matched external-only cloud tasks supplied by the history worker."""
+        return self.apply_print_estimates(task for task in tasks if 'ams_grams' not in task)
+
+    def apply_print_estimates(self, tasks):
+        """Reconcile each mapped, completed task in one atomic inventory update."""
         with self._db_lock, closing(self._get_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            applied = sum(spool_print_usage.apply_external_estimate(conn, task, self._record_level)
-                          for task in tasks)
+            applied = 0
+            for task in tasks:
+                if 'ams_grams' in task:
+                    applied += spool_print_usage.apply_ams_estimates(conn, task, self._record_level)
+                else:
+                    applied += spool_print_usage.apply_external_estimate(conn, task, self._record_level)
         if applied:
             self._refresh_alerts()
         return applied
 
     def _reset_connection(self):
         self._print_usage.reset_connection()
-        with self._db_lock:
+        with self._db_lock, closing(self._get_conn()) as conn, conn:
             self._external_reported = False
             self._live_external = {}
+            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+            conn.execute("UPDATE ams_slot_mounts SET removed_at=?, interrupted=1 WHERE removed_at IS NULL", (now,))
+            conn.execute("""UPDATE ams_print_slots SET interrupted=1
+                            WHERE job_id IN (SELECT id FROM spool_print_jobs WHERE open=1)""")
 
     # =========================================================================
     # AMS Data Processing
@@ -464,6 +489,10 @@ class FilamentTracker:
                     ams_id = int(unit.get('id', 0))
                     if unit.get('tray') == []:
                         conn.execute("UPDATE spools SET is_active=0 WHERE source='ams' AND last_ams_unit=?", (ams_id,))
+                        if 0 <= ams_id < 4:
+                            conn.execute("""UPDATE ams_slot_mounts SET removed_at=?
+                                            WHERE slot BETWEEN ? AND ? AND removed_at IS NULL""",
+                                         (now, ams_id * 4, ams_id * 4 + 3))
                     for tray in unit.get('tray', []):
                         self._update_ams_tray(conn, ams_id, tray, now)
 
@@ -479,6 +508,16 @@ class FilamentTracker:
                                (ams_id, tray_id)).fetchone()
         tray_uuid = tray.get('tray_uuid') or ''
         has_rfid = bool(tray_uuid.strip('0'))
+        if (not has_rfid and current and current['is_rfid'] and tray.get('tray_type')
+                and 'tray_uuid' not in tray and 'tag_uid' not in tray):
+            tray_uuid, has_rfid = current['tray_uuid'], True
+        # Some partial reports expose the tag before the full spool UUID arrives.
+        tag_uid = str(tray.get('tag_uid') or '').strip().upper()
+        if not has_rfid and tag_uid.strip('0') and all(c in '0123456789ABCDEF' for c in tag_uid):
+            tagged = conn.execute("""SELECT tray_uuid FROM spools WHERE is_rfid=1 AND UPPER(tag_uid)=?
+                                     ORDER BY last_seen DESC LIMIT 1""", (tag_uid,)).fetchone()
+            tray_uuid = tagged['tray_uuid'] if tagged else 'RFID_' + tag_uid
+            has_rfid = True
         if not has_rfid:
             profile = tray_profile(tray)
             if current and 'tray_type' not in tray and (profile or set(tray) - {'id', 'tray_uuid', 'tag_uid'}):
@@ -496,7 +535,7 @@ class FilamentTracker:
                         AND is_active=0 AND last_ams_unit=? AND last_tray_slot=? AND material_type=?
                         AND UPPER(SUBSTR(color_hex,1,6))=? ORDER BY last_seen DESC LIMIT 1""",
                         (ams_id, tray_id, tray['tray_type'], color[:6].upper())).fetchone()
-                    occupied = conn.execute("""SELECT 1 FROM spools WHERE tray_uuid=? AND is_active=1
+                    occupied = conn.execute("""SELECT 1 FROM spools WHERE tray_uuid=?
                         AND (last_ams_unit!=? OR last_tray_slot!=?)""", (tray_uuid, ams_id, tray_id)).fetchone()
                     if remembered:
                         tray_uuid = remembered['tray_uuid']
@@ -506,6 +545,8 @@ class FilamentTracker:
                 tray_uuid = ''
         if current and current['tray_uuid'] != tray_uuid:
             conn.execute("UPDATE spools SET is_active=0 WHERE tray_uuid=?", (current['tray_uuid'],))
+        if 0 <= ams_id < 4 and 0 <= tray_id < 4:
+            spool_print_usage.observe_mount(conn, ams_id * 4 + tray_id, tray_uuid, now)
         if not tray_uuid:
             return
         before = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
@@ -523,6 +564,18 @@ class FilamentTracker:
             profile['color_names'] = json.dumps(tray['cols']) if tray['cols'] else None
         self._update_reported_fields(conn, tray_uuid, profile)
         row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+        # A fresh, valid native level supersedes estimates when there is no user-entered baseline.
+        # A repeated snapshot of the same level must not erase fractional usage between reports.
+        if not has_rfid and row['manual_remaining_grams'] is None:
+            weight = row['manual_spool_weight'] or row['spool_weight']
+            old_weight = (before['manual_spool_weight'] or before['spool_weight']) if before else None
+            if (row['manual_remain_percent'] is not None and weight and weight != old_weight):
+                conn.execute("UPDATE spools SET ams_baseline_at=? WHERE tray_uuid=?", (now, tray_uuid))
+                row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+            elif (row['manual_remain_percent'] is None and weight and row['remain_percent'] is not None and
+                    (before is None or weight != old_weight or row['remain_percent'] != before['remain_percent'])):
+                conn.execute("UPDATE spools SET ams_baseline_at=?, ams_used_mg=0 WHERE tray_uuid=?", (now, tray_uuid))
+                row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
         self._record_level(conn, before, row, now)
         level = self._spool_to_dict(row)
         if has_rfid and level['is_low'] and not row['low_alert_sent']:
@@ -852,6 +905,7 @@ class FilamentTracker:
                     return jsonify({"error": "Manufacturer must be printable text of at most 80 characters"}), 400
                 updates['manual_manufacturer'] = name
             for key, minimum, maximum in [('spool_weight', 1, 2147483647), ('remain_percent', 0, 100),
+                                           ('remaining_grams', 0, 2147483647),
                                            ('weight_offset', -2147483647, 2147483647)]:
                 if key not in data:
                     continue
@@ -871,6 +925,18 @@ class FilamentTracker:
                 if previous is None:
                     return jsonify({"error": "Not found"}), 404
                 now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                untagged_ams = previous['source'] == 'ams' and not previous['is_rfid']
+                if 'manual_remaining_grams' in updates and not untagged_ams:
+                    return jsonify({"error": "Gram baseline requires an untagged AMS spool"}), 400
+                if untagged_ams and updates.keys() & {'manual_remaining_grams', 'manual_remain_percent',
+                                                     'manual_spool_weight', 'weight_offset'}:
+                    if 'manual_remain_percent' in updates:
+                        updates.setdefault('manual_remaining_grams', None)
+                    if 'manual_remaining_grams' in updates:
+                        updates['ams_used_mg'] = 0
+                        updates['ams_baseline_at'] = now
+                    elif previous['manual_remaining_grams'] is None:
+                        updates['ams_baseline_at'] = now
                 if previous['source'] == 'external' and updates.keys() & {'manual_remain_percent', 'manual_spool_weight', 'weight_offset'}:
                     updates['external_baseline_at'] = now
                     if 'manual_remain_percent' in updates:
@@ -994,6 +1060,8 @@ class FilamentTracker:
     @staticmethod
     def _history_to_dict(row) -> dict:
         sample = dict(row)
+        if sample['remain_percent'] == -1:
+            sample['remain_percent'] = None
         if sample['remaining_grams'] == -1:
             sample['remaining_grams'] = None
         return sample
@@ -1019,13 +1087,22 @@ class FilamentTracker:
         weight = d['manual_spool_weight'] if d['manual_spool_weight'] is not None else d['reported_spool_weight']
         raw_percent = d['manual_remain_percent'] if d['manual_remain_percent'] is not None else d['reported_remain_percent']
         offset = d['weight_offset'] or 0
-        used_mg = d.pop('external_used_mg')
-        d['external_estimated_grams'] = used_mg / 1000
+        external_used = d.pop('external_used_mg')
+        ams_used = d.pop('ams_used_mg')
+        d['external_estimated_grams'] = external_used / 1000
+        estimated = d['source'] == 'external' or not d['is_rfid']
+        used_mg = external_used if d['source'] == 'external' else ams_used
+        d['estimated_used_grams'] = used_mg / 1000
+        d['baseline_at'] = d['external_baseline_at'] if d['source'] == 'external' else d['ams_baseline_at']
         grams = None
         percent = raw_percent
-        if weight and raw_percent is not None:
+        if d['manual_remaining_grams'] is not None:
+            available_mg = max(0, d['manual_remaining_grams'] * 1000 - used_mg)
+            grams = (available_mg + 500) // 1000
+            percent = min(100, round(available_mg / (10 * weight))) if weight else None
+        elif weight and raw_percent is not None:
             grams = max(0, raw_percent * weight // 100 + offset)
-            if used_mg and d['source'] == 'external' and d['manual_remain_percent'] is not None:
+            if used_mg and estimated and (d['source'] == 'ams' or d['manual_remain_percent'] is not None):
                 available_mg = max(0, raw_percent * weight * 10 + offset * 1000 - used_mg)
                 grams = (available_mg + 500) // 1000
                 percent = min(100, round(available_mg / (10 * weight)))

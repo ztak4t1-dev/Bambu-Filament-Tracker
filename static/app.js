@@ -734,12 +734,13 @@ function detailGrid(details) {
 function renderSpoolInfo(spool) {
     const panel = document.getElementById('modal-spool-info');
     const external = spool.source === 'external';
+    const used = spool.estimated_used_grams ?? spool.external_estimated_grams;
     const location = external ? 'External spool holder' : `AMS ${(spool.last_ams_unit || 0) + 1}, Slot ${(spool.last_tray_slot || 0) + 1}`;
     const live = mismatchedExternal(spool) ? statusData.external_spool : null;
     const details = [
         ['Remaining', weightSummary(spool)],
-        ...(external && spool.external_estimated_grams > 0
-            ? [['Estimated use since last adjustment', estimatedUsage(spool.external_estimated_grams)]]
+        ...(used > 0
+            ? [['Estimated use since last adjustment', estimatedUsage(used)]]
             : []),
         ['Status', spoolStatus(spool) + (spoolInUse(spool) ? ' · In Use' : '')],
         ...profileDetails(spool),
@@ -784,6 +785,7 @@ function renderSpoolInfo(spool) {
 function renderModal(spool) {
     const modal = document.getElementById('modal-content');
     const external = spool.source === 'external';
+    const untagged = spool.source === 'ams' && spool.is_rfid === 0;
     const events = external ? (spool.events || []) : [];
     modal.innerHTML = `
         <button class="modal-close" aria-label="Close" id="modal-close-btn">&times;</button>
@@ -802,11 +804,16 @@ function renderModal(spool) {
             <input type="number" id="edit-capacity" min="1" step="1" value="${escapeHtml(spool.manual_spool_weight ?? '')}">
             <span class="field-hint">Printer capacity: <span id="printer-capacity"></span>. Leave blank to use the printer value.</span>
         </div>
+        ${untagged ? `<div class="editable-field">
+            <label for="edit-grams">Weighed remaining filament (g)</label>
+            <input type="number" id="edit-grams" min="0" step="1" placeholder="Unknown" value="${escapeHtml(spool.manual_remaining_grams ?? '')}">
+            <span class="field-hint">Enter the filament weight without the empty spool. Future prints count down from this weight. Clear it to use a percentage.</span>
+        </div>` : ''}
         <div class="editable-field">
-            <label for="edit-percent">${external ? 'Remaining filament at last adjustment (%)' : 'Remaining filament (%)'}</label>
+            <label for="edit-percent">${external || untagged ? 'Remaining filament at last adjustment (%)' : 'Remaining filament (%)'}</label>
             <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.manual_remain_percent ?? '')}">
             <span class="field-hint">Printer remaining: <span id="printer-remaining"></span>.
-                ${external ? 'Enter the current percentage to set a new starting point for print estimates.' : 'Leave blank to follow the printer.'}</span>
+                ${external || untagged ? 'With a known full weight, the current percentage can serve as a starting point for print estimates.' : 'Leave blank to follow the printer.'}</span>
         </div>
         <div class="editable-field">
             <label for="edit-offset">Weight Offset (grams)</label>
@@ -848,9 +855,21 @@ function renderModal(spool) {
     // Attach event listeners (inline onclick is blocked by CSP)
     document.getElementById('modal-close-btn').addEventListener('click', closeModal);
     document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool));
-    if (external) {
+    if (external || untagged) {
         const percent = document.getElementById('edit-percent');
         percent.addEventListener('input', () => { percent.dataset.edited = 'true'; });
+        if (untagged) {
+            const grams = document.getElementById('edit-grams');
+            const offset = document.getElementById('edit-offset');
+            const updateWeightInputs = () => {
+                percent.disabled = offset.disabled = grams.value !== '';
+            };
+            updateWeightInputs();
+            grams.addEventListener('input', () => {
+                grams.dataset.edited = 'true';
+                updateWeightInputs();
+            });
+        }
     }
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
@@ -893,13 +912,15 @@ async function saveSpool(spool) {
     if (notes !== (spool.notes || '')) payload.notes = notes;
     for (const [id, key, previous, empty] of [
         ['edit-capacity', 'spool_weight', spool.manual_spool_weight ?? null, null],
+        ['edit-grams', 'remaining_grams', spool.manual_remaining_grams ?? null, null],
         ['edit-percent', 'remain_percent', spool.manual_remain_percent ?? null, null],
         ['edit-offset', 'weight_offset', spool.weight_offset ?? 0, 0],
     ]) {
         const field = document.getElementById(id);
+        if (!field || field.disabled) continue;
         if (!field.reportValidity()) return;
         const value = field.value === '' ? empty : Number(field.value);
-        if (value !== previous || (key === 'remain_percent' && field.dataset.edited === 'true')) payload[key] = value;
+        if (value !== previous || field.dataset.edited === 'true') payload[key] = value;
     }
     if (!Object.keys(payload).length) {
         message.textContent = 'No changes';
@@ -942,7 +963,9 @@ function renderUsageHistory(spool) {
         ...readings.map(r => ({ ...r, event: 'Reading' })),
         ...(spool.print_usage || []).map(r => ({
             timestamp: r.estimate_finished_at || r.timestamp, job_name: r.job_name,
-            event: Number.isFinite(r.estimated_grams) ? `Print estimate · ${estimatedUsage(r.estimated_grams)} used` : 'Feed used',
+            event: Number.isFinite(r.estimated_grams)
+                ? `Print estimate · ${estimatedUsage(r.estimated_grams)} used${r.estimate_debited === 0 ? ' (history only)' : ''}`
+                : 'Feed used',
         })),
     ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
     drawUsageChart(readings);
@@ -971,9 +994,12 @@ function renderUsageHistory(spool) {
 
 function drawUsageChart(readings) {
     const container = document.getElementById('usage-chart');
+    const useGrams = readings.some(r => Number.isFinite(r.remaining_grams) && !Number.isFinite(r.remain_percent));
+    const field = useGrams ? 'remaining_grams' : 'remain_percent';
+    const unit = useGrams ? ' g' : '%';
     const samples = readings
-        .filter(r => Number.isFinite(r.remain_percent))
-        .map(r => ({ time: utcDate(r.timestamp).getTime(), percent: r.remain_percent }))
+        .filter(r => Number.isFinite(r[field]))
+        .map(r => ({ time: utcDate(r.timestamp).getTime(), value: r[field] }))
         .filter(s => Number.isFinite(s.time))
         .sort((a, b) => a.time - b.time);
     if (!samples.length) {
@@ -982,23 +1008,24 @@ function drawUsageChart(readings) {
     }
 
     const first = samples[0].time, last = samples[samples.length - 1].time;
-    const left = 42, right = 414, top = 12, bottom = 130;
+    const left = useGrams ? 57 : 42, right = 414, top = 12, bottom = 130;
+    const tickStep = useGrams ? Math.max(1, Math.ceil(samples.reduce((max, s) => Math.max(max, s.value), 0) / 4)) : 25;
     const points = samples.map(s => ({
         x: first === last ? (left + right) / 2 : left + (s.time - first) / (last - first) * (right - left),
-        y: bottom - s.percent / 100 * (bottom - top),
+        y: bottom - s.value / (4 * tickStep) * (bottom - top),
     }));
     const tickLabel = time => new Date(time).toLocaleString(undefined, {
         month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
     });
-    const ticks = [0, 25, 50, 75, 100].map(percent => {
-        const y = bottom - percent / 100 * (bottom - top);
+    const ticks = [0, 1, 2, 3, 4].map(i => {
+        const y = bottom - i / 4 * (bottom - top);
         return `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}"/>
-                <text x="${left - 5}" y="${y + 4}" text-anchor="end">${percent}%</text>`;
+                <text x="${left - 5}" y="${y + 4}" text-anchor="end">${i * tickStep}${unit}</text>`;
     }).join('');
     const dates = first === last ? `<text x="${(left + right) / 2}" y="154" text-anchor="middle">${escapeHtml(tickLabel(first))}</text>`
         : `<text x="${left}" y="154">${escapeHtml(tickLabel(first))}</text><text x="${right}" y="154" text-anchor="end">${escapeHtml(tickLabel(last))}</text>`;
-    const markers = points.map((p, i) => `<circle cx="${p.x}" cy="${p.y}" r="3"><title>${escapeHtml(new Date(samples[i].time).toLocaleString())} · ${samples[i].percent}%</title></circle>`).join('');
-    container.innerHTML = `<svg viewBox="0 0 426 164" role="img" aria-label="Remaining filament percentage over time">
+    const markers = points.map((p, i) => `<circle cx="${p.x}" cy="${p.y}" r="3"><title>${escapeHtml(new Date(samples[i].time).toLocaleString())} · ${samples[i].value}${unit}</title></circle>`).join('');
+    container.innerHTML = `<svg viewBox="0 0 426 164" role="img" aria-label="Remaining filament ${useGrams ? 'weight' : 'percentage'} over time">
         ${ticks}${dates}
         <polyline points="${points.map(p => `${p.x},${p.y}`).join(' ')}"/>${markers}
     </svg>`;
