@@ -1,8 +1,6 @@
 services:
   filament-tracker:
-    build: .
-    image: filament-tracker:local
-    pull_policy: never
+    image: "${FILAMENT_TRACKER_IMAGE:-ghcr.io/ztak4t1-dev/bambu-filament-tracker:latest}"
     restart: unless-stopped
     ports:
       - "${FILAMENT_TRACKER_HOST_PORT:-5000}:5000"

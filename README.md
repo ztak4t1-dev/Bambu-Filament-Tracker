@@ -1,71 +1,91 @@
 # Filament Tracker
 
-A local-network web dashboard for tracking filament spool usage on Bambu Lab printers. Connects to Bambu Cloud MQTT to monitor your AMS in real time, persists spool history in SQLite, and serves a clean web UI accessible from any device on your network.
+Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder from a local web dashboard. The tracker reads the selected feed over Bambu Cloud MQTT, matches completed prints against Bambu Cloud's usage estimates, and keeps each roll's history in SQLite. This project is a fork of [EBTEAM3's Filament Tracker](https://github.com/EBTEAM3/Bambu-Filament-Tracker).
 
-This fork of [EBTEAM3's Filament Tracker](https://github.com/EBTEAM3/Bambu-Filament-Tracker) adds the X1 Carbon external spool to the inventory and estimates usage for AMS spools without RFID tags. The dashboard shows the selected feed, printer-reported material and color, filament presets, and manufacturer logos.
+## Screenshots
 
-## Upstream screenshots
+![Dashboard showing AMS slots, the external spool and the filament inventory](docs/screenshots/dashboard.png)
 
-<img width="2550" height="1287" alt="Screenshot 2026-03-09 175327" src="https://github.com/user-attachments/assets/a8969108-d55a-4532-aa89-4680089dd420" />
-<img width="1739" height="386" alt="Screenshot 2026-03-08 140504" src="https://github.com/user-attachments/assets/9807ddfd-bed7-4a01-a604-701730d979ab" />
-<img width="658" height="1105" alt="Screenshot 2026-03-09 175349" src="https://github.com/user-attachments/assets/253a99f6-eb8f-4463-975c-00ec768a2d82" />
+**Dashboard.** In this sample inventory, the external PETG-CF roll is marked **In Use** and AMS 1-2 is empty. **All Spools** also includes stored rolls, with their last known location and the time they were last seen.
 
-## How It Works
+| Spool detail | Usage history |
+| --- | --- |
+| [![Spool settings for an AMS roll without RFID](docs/screenshots/spool-detail.png)](docs/screenshots/spool-detail.png) | [![Remaining-filament chart and print estimates for one spool](docs/screenshots/usage-history.png)](docs/screenshots/usage-history.png) |
+| The PolyTerra PLA in AMS 1-1 was weighed at 785 g. After 135 g of estimated use, it has 650 g remaining. | The latest job used an estimated 24 g of this spool, taking its remaining weight from 674 g to 650 g. |
 
-```
-Bambu Printer ──MQTT──> Filament Tracker (Python) ──> Web UI (http://your-server:5000)
-                              │
-                              └── SQLite database (spool history, weights, alerts)
-```
+## What's new in this fork
 
-1. **Filament Tracker** connects to Bambu Cloud MQTT and monitors AMS data
-2. The tracker records each loaded spool with the material, color, weight and RFID details the printer reports
-3. Remaining filament is tracked over time as prints consume material
-4. A **web dashboard** shows current AMS status, full spool inventory, usage charts, and low-stock alerts
+- **External rolls in the inventory.** The X1 Carbon's external holder has its own card alongside the AMS slots. **Change external spool** records a fresh roll or remounts a previously stored one, preserving each roll's usage and mount history even when two rolls share a color and material.
+- **Printer presets and brands.** Both feeds show the reported color, material, filament preset and nozzle temperature limits. Spool details show the selected flow dynamics calibration profile when available. The dashboard recognizes manufacturer logos and lets you set a roll's brand manually.
+- **AMS humidity.** The dashboard header shows first-generation AMS humidity on Bambu Studio's five levels, from A (driest) to E (most humid). Temperature is hidden for this model.
+- **Compact layout.** Spool rings show the remaining percentage or a question mark when it is unknown. Transparent Bambu Studio equipment icons distinguish the feeds. The inventory adapts to narrow screens, and long print names leave room for print progress. The browser tab uses the same spool-ring icon as the header.
 
-## Features
+### How remaining weight is tracked
 
-- **Real-time AMS view** — see which slot is feeding the printer and its remaining weight when known. First-generation AMS units show humidity on Bambu Studio's A–E scale.
-- **Spool inventory** — every spool ever loaded is tracked, sortable by weight, material, or last seen
-- **Usage history charts** — per-spool usage graphed over time
-- **Low filament alerts** — configurable threshold with web UI and optional FCM push notifications
-- **Weight offset** — apply a +/- gram correction per spool if the printer's reported weight doesn't match reality
-- **Non-RFID AMS spools** — enter the net filament weight in **Weighed remaining filament (g)**. After a completed print, the tracker matches Bambu Cloud's usage estimates to the physical slots observed during the job. Each eligible spool counts down separately in whole grams. An unknown starting weight still allows the tracker to record usage history.
-- **External spool** — use **Change external spool** when replacing the roll on the holder. Set the full weight and current percentage to track estimated grams remaining across completed prints.
-- **Custom names & notes** — label your spools and add notes via the web UI
-- **Test mode** — preview the full UI with mock data, no printer or MQTT needed
-- **Docker support** — build the included Dockerfile and keep the spool database in a persistent volume
-- **Standalone or integrated** — runs on its own, or alongside [Bambu Progress Notification](https://github.com/EBTEAM3/Bambu-Progress-Notification) sharing a single MQTT connection
+| Feed | How to set the starting weight | What happens after a print |
+| --- | --- | --- |
+| AMS with RFID | The tracker reads the printer's reported remaining percentage and capacity. | The dashboard follows the printer's readings. |
+| AMS without RFID | Enter the net weight in **Weighed remaining filament (g)**. Full capacity is optional. | Each observed slot receives its own estimated usage. A multicolor job can reduce two rolls by different amounts. Until a starting weight is known, the tracker can still record usage in that roll's history. |
+| External holder | Set **Remaining filament at last adjustment (%)** and supply **Full filament weight (g)** if the capacity is unknown. | A completed external-only print reduces the remaining weight when the same roll was mounted throughout the job. |
+
+Remaining weight is displayed to the nearest gram. For example, starting at 100 g and using an estimated 0.98 g leaves **99 g** on screen. The tracker checks the cloud record against the feeds it observed and counts each matched estimate once. Reweighing a roll sets a new starting point for subsequent prints.
+
+Each roll also supports a custom name, notes, a usage chart and low-stock alerts. The dashboard can run in test mode with sample data or share an MQTT connection with [Bambu Progress Notification](https://github.com/EBTEAM3/Bambu-Progress-Notification).
 
 ## Requirements
 
 - **Printer**: Any Bambu Lab printer with AMS connected to Bambu Cloud
 - **Server**: Any always-on machine — Raspberry Pi, home server, WSL, VPS, etc.
-- **Python**: 3.9+
+- **Runtime**: Docker with Compose, or Python 3.9+ for a manual installation
 - **Network**: Server and browser device on the same local network
 
 ## Quick Start
 
-### Option A: Docker (Recommended)
+### Docker Compose
 
-Docker Compose builds this fork locally and stores the inventory in the `filament-tracker-db` volume.
+Compose pulls `ghcr.io/ztak4t1-dev/bambu-filament-tracker:latest`. The public image supports `linux/amd64` and `linux/arm64` and can be pulled without signing in. [GitHub Container Registry package](https://github.com/ztak4t1-dev/Bambu-Filament-Tracker/pkgs/container/bambu-filament-tracker)
 
 ```bash
 git clone https://github.com/ztak4t1-dev/Bambu-Filament-Tracker.git
 cd Bambu-Filament-Tracker
-docker compose build
 
 # Create the config on first setup and enter your Bambu credentials
 mkdir -p config
 test -f config/config.py || cp config.example.py config/config.py
 nano config/config.py  # fill in your Bambu credentials
 
+docker compose pull
 docker compose up -d
 ```
 
-Open `http://localhost:5000` on the Docker host or use its LAN address from another device. To change the host port, set `FILAMENT_TRACKER_HOST_PORT` in a `.env` file beside `compose.yaml`. After updating the source, run `docker compose up -d --build`.
+Open `http://localhost:5000` on the Docker host or use its LAN address from another device. To change the host port, set `FILAMENT_TRACKER_HOST_PORT` in a `.env` file beside `compose.yaml`. To update, run `docker compose pull` followed by `docker compose up -d`. The `filament-tracker-db` volume keeps the inventory across updates.
 
-### Option B: Manual Python Setup
+### Portainer stack
+
+For a fresh installation, create `/opt/filament-tracker/config` on the Docker host. Copy [config.example.py](config.example.py) into that directory as `config.py` and fill in your Bambu credentials. In Portainer, open **Stacks → Add stack → Web editor** and deploy the following Compose file. Adjust the host path and port for your installation.
+
+```yaml
+services:
+  filament-tracker:
+    image: ghcr.io/ztak4t1-dev/bambu-filament-tracker:latest
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      - /opt/filament-tracker/config:/app/config:ro
+      - filament-tracker-db:/app/data
+
+volumes:
+  filament-tracker-db:
+```
+
+For an existing stack, keep its current config mount, database volume and host port when switching the service image to this fork. To upgrade the `latest` tag, update the stack with **Re-pull image and redeploy** enabled.
+
+### Build the image locally
+
+From the clone, run `docker build -t filament-tracker:local .` and set `FILAMENT_TRACKER_IMAGE=filament-tracker:local` in `.env`. With your config in place, start it with `docker compose up -d --pull never`.
+
+### Manual Python setup
 
 ```bash
 git clone https://github.com/ztak4t1-dev/Bambu-Filament-Tracker.git
@@ -86,7 +106,7 @@ You need your **User ID**, **Access Token**, and **Printer Serial Number**.
 
 **Using Docker** (no Python install needed):
 ```bash
-docker run --rm -it filament-tracker:local python3 get_credentials.py
+docker run --rm -it ghcr.io/ztak4t1-dev/bambu-filament-tracker:latest python3 get_credentials.py
 ```
 
 **Without Docker**:
@@ -101,7 +121,7 @@ Alternatively, find them manually in Bambu Studio's config files — see the [Ba
 
 ### Configure
 
-Edit `config.py` with your values:
+Edit `config/config.py` with your values:
 
 ```python
 BAMBU_USER_ID = "YOUR_NUMERIC_USER_ID"
@@ -134,7 +154,7 @@ Starts the web UI with mock spool data so you can preview the dashboard without 
 
 ## Weight Offset
 
-The AMS reports spool weight based on the RFID chip data and rotation tracking. This can sometimes be inaccurate. The weight offset feature lets you apply a permanent +/- gram correction to any spool.
+When an AMS spool's reported percentage consistently gives the wrong weight, a per-spool offset can correct the estimate.
 
 1. Click a spool in the web UI to open its detail view
 2. Set the **Weight Offset** field (e.g., `-50` if the printer over-reports by 50g, or `+30` if it under-reports)
@@ -238,7 +258,7 @@ FilamentTracker/
 |---------|----------|
 | "config.py not found!" | Copy `config.example.py` to `config/config.py` and fill in your values (Docker: mount a directory to `/app/config/`) |
 | "No module named 'flask'" | Run `pip3 install -r requirements.txt` |
-| Port 5000 blocked | Change `FILAMENT_TRACKER_PORT` in config.py (try 5001) |
+| Port 5000 already in use | For Docker Compose, set `FILAMENT_TRACKER_HOST_PORT=5001` in `.env` and rerun `docker compose up -d`. For manual setup, change `FILAMENT_TRACKER_PORT` in `config/config.py`. |
 | MQTT connection failed | Check your Bambu credentials. Ensure port 8883 is not blocked |
 | No spools appearing | Load filament into the AMS — spools appear when the printer reports AMS data |
 | A non-RFID AMS spool shows an unknown weight | Open the spool, enter the weight of the filament alone in **Weighed remaining filament (g)**, and select **Save Changes**. Full spool capacity is optional. |
