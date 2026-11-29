@@ -147,6 +147,10 @@ function quantity(value, unit, missing = 'Not reported') {
     return Number.isFinite(value) ? `${value}${unit}` : missing;
 }
 
+function estimatedUsage(grams) {
+    return grams > 0 && grams < 0.5 ? 'under 1 g' : quantity(Math.round(grams), ' g');
+}
+
 function weightSummary(spool) {
     const grams = quantity(spool.remaining_grams, 'g', 'Weight unknown');
     const capacity = quantity(spool.spool_weight, 'g', 'Capacity unknown');
@@ -278,10 +282,17 @@ function renderHeader(status) {
     }
     envContainer.innerHTML = keys.map(id => {
         const a = info[id];
-        const unitLabel = a.tray_count === 1 ? 'HT' : parseInt(id) + 1;
-        const temp = a.temp ? a.temp.toFixed(1) + '\u00B0C' : '--';
-        const hum = a.humidity ? a.humidity + '%' : (a.humidity_index ? a.humidity_index + '/5' : '--');
-        return `<div class="ams-env-item"><span class="ams-env-label">AMS ${escapeHtml(String(unitLabel))}</span><span class="ams-env-temp">${escapeHtml(temp)}</span><span class="ams-env-hum">${escapeHtml(hum)}</span></div>`;
+        const ht = a.model_id === 4 || (a.model_id == null && a.tray_count === 1);
+        const unitLabel = ht ? 'HT' : Number(id) + 1;
+        const label = `<span class="ams-env-label">AMS ${escapeHtml(String(unitLabel))}</span>`;
+        if (a.model_id === 1) {
+            // The printer reports 5 for the driest level (Studio's A), 1 for the wettest (E).
+            const grade = [null, 'E', 'D', 'C', 'B', 'A'][a.humidity_index] || '—';
+            return `<div class="ams-env-item">${label}<span class="ams-env-hum" title="Humidity level: A (driest) to E (most humid)">Humidity ${grade}</span></div>`;
+        }
+        const temp = Number.isFinite(a.temp) ? a.temp.toFixed(1) + '\u00B0C' : '--';
+        const hum = Number.isFinite(a.humidity) ? a.humidity + '%' : (a.humidity_index ? a.humidity_index + '/5' : '--');
+        return `<div class="ams-env-item">${label}<span class="ams-env-temp">${escapeHtml(temp)}</span><span class="ams-env-hum">${escapeHtml(hum)}</span></div>`;
     }).join('');
 }
 
@@ -727,6 +738,9 @@ function renderSpoolInfo(spool) {
     const live = mismatchedExternal(spool) ? statusData.external_spool : null;
     const details = [
         ['Remaining', weightSummary(spool)],
+        ...(external && spool.external_estimated_grams > 0
+            ? [['Estimated use since last adjustment', estimatedUsage(spool.external_estimated_grams)]]
+            : []),
         ['Status', spoolStatus(spool) + (spoolInUse(spool) ? ' · In Use' : '')],
         ...profileDetails(spool),
         ['Nozzle Temp', nozzleRange(spool)],
@@ -789,9 +803,10 @@ function renderModal(spool) {
             <span class="field-hint">Printer capacity: <span id="printer-capacity"></span>. Leave blank to use the printer value.</span>
         </div>
         <div class="editable-field">
-            <label for="edit-percent">Remaining filament (%)</label>
+            <label for="edit-percent">${external ? 'Remaining filament at last adjustment (%)' : 'Remaining filament (%)'}</label>
             <input type="number" id="edit-percent" min="0" max="100" step="1" value="${escapeHtml(spool.manual_remain_percent ?? '')}">
-            <span class="field-hint">Printer remaining: <span id="printer-remaining"></span>. Leave blank to follow the printer.</span>
+            <span class="field-hint">Printer remaining: <span id="printer-remaining"></span>.
+                ${external ? 'Enter the current percentage to set a new starting point for print estimates.' : 'Leave blank to follow the printer.'}</span>
         </div>
         <div class="editable-field">
             <label for="edit-offset">Weight Offset (grams)</label>
@@ -833,6 +848,10 @@ function renderModal(spool) {
     // Attach event listeners (inline onclick is blocked by CSP)
     document.getElementById('modal-close-btn').addEventListener('click', closeModal);
     document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool));
+    if (external) {
+        const percent = document.getElementById('edit-percent');
+        percent.addEventListener('input', () => { percent.dataset.edited = 'true'; });
+    }
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
     const brandSelect = document.getElementById('edit-manufacturer');
@@ -880,7 +899,7 @@ async function saveSpool(spool) {
         const field = document.getElementById(id);
         if (!field.reportValidity()) return;
         const value = field.value === '' ? empty : Number(field.value);
-        if (value !== previous) payload[key] = value;
+        if (value !== previous || (key === 'remain_percent' && field.dataset.edited === 'true')) payload[key] = value;
     }
     if (!Object.keys(payload).length) {
         message.textContent = 'No changes';
@@ -921,7 +940,10 @@ function renderUsageHistory(spool) {
     const readings = spool.history || [];
     const rows = [
         ...readings.map(r => ({ ...r, event: 'Reading' })),
-        ...(spool.print_usage || []).map(r => ({ timestamp: r.timestamp, job_name: r.job_name, event: 'Feed used' })),
+        ...(spool.print_usage || []).map(r => ({
+            timestamp: r.estimate_finished_at || r.timestamp, job_name: r.job_name,
+            event: Number.isFinite(r.estimated_grams) ? `Print estimate · ${estimatedUsage(r.estimated_grams)} used` : 'Feed used',
+        })),
     ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
     drawUsageChart(readings);
 

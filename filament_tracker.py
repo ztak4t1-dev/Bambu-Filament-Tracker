@@ -27,6 +27,7 @@ import sqlite3
 import sys
 import time
 import logging
+import math
 import hmac
 import threading
 import random
@@ -152,6 +153,8 @@ class FilamentTracker:
                 "external_pending": "TEXT",
                 "manual_spool_weight": "INTEGER",
                 "manual_remain_percent": "INTEGER",
+                "external_used_mg": "INTEGER NOT NULL DEFAULT 0",
+                "external_baseline_at": "TEXT",
                 "manual_manufacturer": "TEXT",
                 "filament_profile_id": "TEXT",
                 "pressure_advance_k": "REAL",
@@ -175,6 +178,14 @@ class FilamentTracker:
                 conn.execute("""UPDATE usage_history SET is_placeholder = 1 WHERE remain_percent = 100
                                 AND tray_uuid IN (SELECT tray_uuid FROM spools WHERE source='ams' AND is_rfid=0)""")
                 conn.execute("UPDATE spools SET remain_percent = NULL WHERE source='ams' AND is_rfid=0 AND remain_percent=100")
+            if 'external_baseline_at' not in existing:
+                # The previous version only wrote observed or manually entered levels, never print estimates.
+                # With no historical level, use this migration as the earliest safe reconciliation point.
+                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                conn.execute("""UPDATE spools SET external_baseline_at = COALESCE(
+                                (SELECT MAX(timestamp) FROM usage_history h WHERE h.tray_uuid = spools.tray_uuid
+                                 AND h.is_placeholder = 0), ?) WHERE source = 'external'
+                                AND manual_remain_percent IS NOT NULL""", (now,))
             spool_print_usage.install(conn)
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -235,7 +246,7 @@ class FilamentTracker:
         assignments = ', '.join(f'{key} = ?' for key in values)
         conn.execute(f'UPDATE spools SET {assignments} WHERE tray_uuid = ?', (*values.values(), tray_uuid))
 
-    def _record_level(self, conn, before, after, now):
+    def _record_level(self, conn, before, after, now, job_name=None):
         """Record one effective level reading per change within the inventory transaction."""
         current = self._spool_to_dict(after)
         percent, grams = current['remain_percent'], current['remaining_grams']
@@ -246,8 +257,8 @@ class FilamentTracker:
             if (percent, grams) == (previous['remain_percent'], previous['remaining_grams']):
                 return
         state = getattr(self.bridge, 'state', None)
-        job = None
-        if state and current['is_active'] and getattr(state, 'gcode_state', None) in ('RUNNING', 'PAUSE'):
+        job = job_name
+        if not job and state and current['is_active'] and getattr(state, 'gcode_state', None) in ('RUNNING', 'PAUSE'):
             slot = None
             if current['source'] == 'external':
                 slot = 254
@@ -370,6 +381,20 @@ class FilamentTracker:
     def _confirmed_feed(self):
         return -1 if self._tray_now == 254 and not self._external_inventory_matched else self._tray_now
 
+    def has_pending_external_prints(self):
+        with self._db_lock, closing(self._get_conn()) as conn:
+            return spool_print_usage.has_pending_external(conn)
+
+    def apply_external_print_estimates(self, tasks):
+        """Apply completed, printer-matched external-only cloud tasks supplied by the history worker."""
+        with self._db_lock, closing(self._get_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            applied = sum(spool_print_usage.apply_external_estimate(conn, task, self._record_level)
+                          for task in tasks)
+        if applied:
+            self._refresh_alerts()
+        return applied
+
     def _reset_connection(self):
         self._print_usage.reset_connection()
         with self._db_lock:
@@ -379,6 +404,14 @@ class FilamentTracker:
     # =========================================================================
     # AMS Data Processing
     # =========================================================================
+
+    @staticmethod
+    def _humidity_value(value, minimum, maximum):
+        try:
+            measurement = int(str(value))
+        except ValueError:
+            return None
+        return measurement if minimum <= measurement <= maximum else None
 
     def update_ams_data(self, ams_payload: dict):
         """Parse AMS data from MQTT and upsert into the database."""
@@ -396,14 +429,28 @@ class FilamentTracker:
             # Capture per-unit environment data (temp, humidity, tray count)
             for unit in ams_units:
                 uid = int(unit.get("id", 0))
-                # humidity_raw = actual %, humidity = 1-5 index (inverted: 5=dry, 1=wet)
-                info = self._ams_info.get(uid, {"temp": 0, "humidity": None, "humidity_index": 0, "tray_count": 0}).copy()
+                # Bambu Studio reads the AMS model from the low nibble of the hex info word.
+                # Legacy X-series reports omit it for the original AMS. HT unit IDs start at 128.
+                info = self._ams_info.get(uid, {"model_id": 1 if uid < 4 else None, "temp": None,
+                                                "humidity": None, "humidity_index": None, "tray_count": 0}).copy()
+                if "info" in unit:
+                    try:
+                        word = unit["info"]
+                        model_id = (word if type(word) is int else int(word, 16)) & 0xF
+                        if model_id:  # 0 denotes a dummy entry.
+                            info["model_id"] = model_id
+                    except (TypeError, ValueError):
+                        pass
                 if "temp" in unit:
-                    info["temp"] = float(unit["temp"] or 0)
+                    try:
+                        temp = float(unit["temp"])
+                        info["temp"] = temp if math.isfinite(temp) else None
+                    except (TypeError, ValueError):
+                        info["temp"] = None
                 if "humidity_raw" in unit:
-                    info["humidity"] = int(unit["humidity_raw"] or 0) or None
+                    info["humidity"] = self._humidity_value(unit["humidity_raw"], 0, 100)
                 if "humidity" in unit:
-                    info["humidity_index"] = int(unit["humidity"] or 0)
+                    info["humidity_index"] = self._humidity_value(unit["humidity"], 1, 5)
                 if "tray" in unit:
                     slot_count = max((int(tray.get('id', 0)) + 1 for tray in unit['tray']), default=0)
                     info["tray_count"] = max(info["tray_count"], slot_count)
@@ -644,9 +691,9 @@ class FilamentTracker:
 
         # Mock AMS environment data for test mode
         self._ams_info = {
-            0: {"temp": 24.5, "humidity": 23, "humidity_index": 4, "tray_count": 4},
-            1: {"temp": 23.0, "humidity": 18, "humidity_index": 5, "tray_count": 4},
-            2: {"temp": 25.0, "humidity": 15, "humidity_index": 5, "tray_count": 1},  # AMS-HT
+            0: {"model_id": 1, "temp": 24.5, "humidity": 23, "humidity_index": 4, "tray_count": 4},
+            1: {"model_id": 3, "temp": 23.0, "humidity": 18, "humidity_index": 5, "tray_count": 4},
+            2: {"model_id": 4, "temp": 25.0, "humidity": 15, "humidity_index": 5, "tray_count": 1},  # AMS-HT
         }
         self._tray_now = 2  # AMS 0, slot 2 (ABS spool) is currently printing
 
@@ -823,10 +870,14 @@ class FilamentTracker:
                 previous = conn.execute("SELECT * FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
                 if previous is None:
                     return jsonify({"error": "Not found"}), 404
+                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                if previous['source'] == 'external' and updates.keys() & {'manual_remain_percent', 'manual_spool_weight', 'weight_offset'}:
+                    updates['external_baseline_at'] = now
+                    if 'manual_remain_percent' in updates:
+                        updates['external_used_mg'] = 0
                 set_clause = ', '.join(f"{key} = ?" for key in updates)
                 conn.execute(f"UPDATE spools SET {set_clause} WHERE tray_uuid = ?", (*updates.values(), tray_uuid))
                 row = conn.execute("SELECT * FROM spools WHERE tray_uuid = ?", (tray_uuid,)).fetchone()
-                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
                 tracker._record_level(conn, previous, row, now)
                 return jsonify(tracker._spool_to_dict(row))
 
@@ -968,11 +1019,17 @@ class FilamentTracker:
         weight = d['manual_spool_weight'] if d['manual_spool_weight'] is not None else d['reported_spool_weight']
         raw_percent = d['manual_remain_percent'] if d['manual_remain_percent'] is not None else d['reported_remain_percent']
         offset = d['weight_offset'] or 0
+        used_mg = d.pop('external_used_mg')
+        d['external_estimated_grams'] = used_mg / 1000
         grams = None
         percent = raw_percent
         if weight and raw_percent is not None:
             grams = max(0, raw_percent * weight // 100 + offset)
-            if offset:
+            if used_mg and d['source'] == 'external' and d['manual_remain_percent'] is not None:
+                available_mg = max(0, raw_percent * weight * 10 + offset * 1000 - used_mg)
+                grams = (available_mg + 500) // 1000
+                percent = min(100, round(available_mg / (10 * weight)))
+            elif offset:
                 percent = min(100, round(grams * 100 / weight))
         d.update(spool_weight=weight, raw_remain_percent=raw_percent, remain_percent=percent, remaining_grams=grams,
                  is_low=grams is not None and self.low_alert_grams > 0 and grams < self.low_alert_grams)
@@ -1136,6 +1193,8 @@ def main():
 
         # Start Flask in daemon thread
         tracker.start()
+        from cloud_print_usage import start_sync
+        usage_sync = start_sync(tracker, mqtt_server, printer_serial, access_token)
 
         # Run MQTT (blocks)
         logger.info("=" * 50)
@@ -1151,6 +1210,9 @@ def main():
         except Exception as e:
             logger.error(f"Fatal error: {e}")
             raise
+        finally:
+            if usage_sync is not None:
+                usage_sync.set()
 
 
 if __name__ == '__main__':
