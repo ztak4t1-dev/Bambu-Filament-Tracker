@@ -361,6 +361,11 @@ class FilamentTracker:
                     return
                 for key in verifying:
                     del pending[key]
+                # Only the confirming report can attribute physical readings to this roll.
+                # Older cached values may still describe the spool that just came off.
+                for key in ('is_rfid', 'spool_weight', 'remain_percent', 'zero_without_weight'):
+                    if key not in changes:
+                        self._live_external.pop(key, None)
                 changes = dict(self._live_external)
             self._external_inventory_matched = True
 

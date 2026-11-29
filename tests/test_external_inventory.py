@@ -123,6 +123,17 @@ class ExternalInventoryTest(unittest.TestCase):
         self.report(vt_tray=tagged)
         self.assertEqual((1, 1000), (active()['is_rfid'], active()['remaining_grams']))
 
+    def test_previous_external_tag_does_not_follow_a_remounted_roll(self):
+        untagged = {'tray_type': 'PLA', 'tray_color': '112233FF', 'tray_info_idx': 'GFA00'}
+        self.report(vt_tray=untagged)
+        original = self.holder()['tray_uuid']
+        self.report(vt_tray={'tray_type': 'PETG', 'tray_color': 'FFFFFFFF', 'tray_info_idx': 'GFG50',
+                             'tag_uid': '0011223344556677', 'tray_weight': '750', 'remain': '20'})
+        self.replace(tray_uuid=original)
+        self.report(vt_tray=untagged)
+        roll = self.api.get('/api/spools/' + original).get_json()
+        self.assertEqual((0, 1000, None), (roll['is_rfid'], roll['remaining_grams'], roll['reported_spool_weight']))
+
     def test_upgrade_old_database(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.executescript("""
