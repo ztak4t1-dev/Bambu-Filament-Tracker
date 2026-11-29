@@ -44,11 +44,6 @@ function hexToRgba(hex) {
     return `rgba(${c.r}, ${c.g}, ${c.b}, ${c.a})`;
 }
 
-function isTransparent(hex) {
-    const c = parseColor(hex);
-    return c.a < 0.9;
-}
-
 function utcDate(timestamp) {
     const iso = /(?:Z|[+-]\d\d:\d\d)$/i.test(timestamp) ? timestamp : timestamp + 'Z';
     return new Date(iso);
@@ -66,17 +61,6 @@ function timeAgo(isoStr) {
     if (hours < 24) return `${hours}h ago`;
     const days = Math.floor(hours / 24);
     return `${days}d ago`;
-}
-
-function materialBadgeClass(material) {
-    const m = (material || '').toLowerCase();
-    if (m.includes('petg')) return 'petg';
-    if (m.includes('abs')) return 'abs';
-    if (m.includes('tpu')) return 'tpu';
-    if (m.includes('pa') || m.includes('nylon')) return 'pa';
-    if (m.includes('pc')) return 'pc';
-    if (m.includes('pva')) return 'pva';
-    return '';
 }
 
 function spoolName(spool) {
@@ -170,19 +154,20 @@ function weightSummary(spool) {
     return `${grams} / ${capacity} · ${percent}`;
 }
 
-function createSpoolIcon(colorHex, remainPercent, size) {
-    const color = hexToRgba(colorHex || 'CCCCCCFF');
-    const pct = Math.max(0, Math.min(100, remainPercent || 0));
+function createSpoolIcon(remainPercent, size) {
     const el = document.createElement('div');
     el.className = 'spool-icon';
-    if (isTransparent(colorHex)) el.classList.add('transparent');
-    el.style.width = size + 'px';
-    el.style.height = size + 'px';
-    if (remainPercent === null) {
-        el.classList.add('unmeasured');
-        el.style.backgroundColor = color;
+    el.style.setProperty('--ring-size', size + 'px');
+    el.setAttribute('role', 'img');
+    if (Number.isFinite(remainPercent)) {
+        const percent = Math.max(0, Math.min(100, remainPercent));
+        el.style.setProperty('--ring-fill', percent + '%');
+        el.textContent = percent + '%';
+        el.setAttribute('aria-label', percent + '% remaining');
     } else {
-        el.style.background = `conic-gradient(${color} 0% ${pct}%, #333 ${pct}% 100%)`;
+        el.classList.add('unmeasured');
+        el.textContent = '?';
+        el.setAttribute('aria-label', 'Remaining amount unknown');
     }
     return el;
 }
@@ -330,92 +315,59 @@ function withPrinterSettings(spool) {
 
 function renderAMS(spools) {
     const container = document.getElementById('ams-container');
-    container.innerHTML = '';
+    container.replaceChildren();
 
-    const units = {};
-    spools.filter(s => s.is_active && s.source !== 'external').forEach(s => {
-        const u = s.last_ams_unit || 0;
-        if (!units[u]) units[u] = [];
-        units[u].push(s);
-    });
+    const units = new Map(Object.keys(amsInfo).map(id => [Number(id), new Map()]));
+    for (const spool of spools) {
+        if (!spool.is_active || spool.source === 'external') continue;
+        const id = Number(spool.last_ams_unit ?? 0);
+        if (!units.has(id)) units.set(id, new Map());
+        if (spool.last_tray_slot != null) units.get(id).set(Number(spool.last_tray_slot), spool);
+    }
 
-    // Include AMS units that have amsInfo but no active spools (empty AMS-HT etc.)
-    Object.keys(amsInfo).forEach(id => {
-        if (!units[id]) units[id] = [];
-    });
-
-    Object.keys(units).sort().forEach(unitId => {
-        const info = amsInfo[unitId];
-        const trayCount = info ? info.tray_count : 4;
-        const isHT = trayCount === 1;
-
-        const row = addSpoolUnit(container, isHT ? 'AMS-HT' : `AMS ${parseInt(unitId) + 1}`, isHT ? 'ams-ht' : 'ams');
-        if (isHT) row.classList.add('ams-ht');
-
-        const slotMap = {};
-        units[unitId].forEach(s => { slotMap[s.last_tray_slot] = s; });
-
-        for (let slot = 0; slot < trayCount; slot++) {
-            const spool = slotMap[slot];
-            if (spool) {
-                row.appendChild(createActiveCard(spool, slot));
-            } else {
-                row.appendChild(createEmptyCard(slot, Number(unitId) * 4 + slot === trayNow));
-            }
+    let bank;
+    let htNumber = 0;
+    const ids = [...units.keys()].sort((a, b) => a - b);
+    const htCount = ids.filter(id => amsInfo[id]?.tray_count === 1).length;
+    for (const id of ids) {
+        const count = amsInfo[id]?.tray_count ?? 4;
+        const single = count === 1;
+        if (single) htNumber++;
+        if (!bank || !single) bank = addLoadedBank(container);
+        for (let slot = 0; slot < count; slot++) {
+            const label = single ? (htCount > 1 ? `AMS-HT ${htNumber}` : 'AMS-HT') : `AMS ${id + 1}-${slot + 1}`;
+            const spool = units.get(id).get(slot);
+            bank.appendChild(createLoadedCard(label, single ? 'ams-ht' : 'ams', spool, id * 4 + slot === trayNow));
         }
-    });
+    }
 
     const external = externalOnHolder(spools);
-    const changeButton = document.createElement('button');
-    changeButton.type = 'button';
-    changeButton.className = 'change-spool-btn';
-    changeButton.textContent = 'Change spool';
-    changeButton.onclick = () => openExternalChange(statusData.external_spool?.inventory_tray_uuid || external?.tray_uuid || null);
-    const row = addSpoolUnit(container, 'External spool', 'external', changeButton);
-    if (external && (external.tray_uuid || external.material_type || external.color_hex || external.filament_name ||
-        external.filament_profile_id || external.calibration_profile_name || external.calibration_index != null)) {
-        row.appendChild(createActiveCard({ ...external, source: 'external', is_active: true }));
-    } else {
-        row.appendChild(createEmptyCard(null, trayNow === X1C_EXTERNAL_TRAY));
-    }
+    const reported = external && (external.tray_uuid || external.material_type || external.color_hex ||
+        external.filament_name || external.filament_profile_id || external.calibration_profile_name ||
+        external.calibration_index != null);
+    const holder = reported ? { ...external, source: 'external', is_active: true } : null;
+    if (!bank) bank = addLoadedBank(container);
+    bank.appendChild(createLoadedCard('External spool', 'external', holder, trayNow === X1C_EXTERNAL_TRAY));
+
+    document.getElementById('change-external-spool').onclick = () =>
+        openExternalChange(statusData.external_spool?.inventory_tray_uuid || external?.tray_uuid || null);
 }
 
-function addSpoolUnit(container, title, icon, action) {
-    const unit = document.createElement('div');
-    unit.className = 'ams-unit';
-    const heading = document.createElement('div');
-    heading.className = 'ams-unit-heading';
-    const label = document.createElement('h3');
-    label.className = 'ams-unit-label';
-    label.textContent = title;
-    const image = document.createElement('img');
-    image.className = 'feed-icon';
-    image.src = `/static/feed-icons/${icon}.svg`;
-    image.alt = '';
-    label.prepend(image);
-    heading.appendChild(label);
-    if (action) heading.appendChild(action);
-    unit.appendChild(heading);
-    const row = document.createElement('div');
-    row.className = 'ams-tray-row';
-    unit.appendChild(row);
-    container.appendChild(unit);
-    return row;
+function addLoadedBank(container) {
+    const bank = document.createElement('div');
+    bank.className = 'loaded-bank';
+    container.appendChild(bank);
+    return bank;
 }
 
-function markInUse(card) {
-    card.classList.add('printing');
-    const tag = document.createElement('span');
-    tag.className = 'in-use-tag';
-    tag.textContent = 'In Use';
-    card.appendChild(tag);
-}
-
-function createActiveCard(spool, slot) {
-    const external = spool.source === 'external';
-    const canOpen = spool.tray_uuid || (external && spool.reported);
+function createLoadedCard(label, feed, spool, selected) {
+    const external = feed === 'external';
+    const canOpen = spool && (spool.tray_uuid || (external && spool.reported));
+    const inUse = spool ? spoolInUse(spool) : selected;
     const card = document.createElement(canOpen ? 'button' : 'div');
-    card.className = 'spool-card';
+    card.className = 'spool-card loaded-slot';
+    card.classList.toggle('empty', !spool);
+    card.classList.toggle('printing', inUse);
     if (canOpen) {
         card.type = 'button';
         card.onclick = spool.tray_uuid ? () => openDetail(spool.tray_uuid) : () => openExternalPrinterDetails(spool);
@@ -423,80 +375,55 @@ function createActiveCard(spool, slot) {
         card.classList.add('untracked');
     }
 
-    if (!external) {
-        const badge = document.createElement('div');
-        badge.className = 'slot-badge';
-        badge.textContent = slot + 1;
-        card.appendChild(badge);
+    const heading = document.createElement('span');
+    heading.className = 'loaded-location';
+    const icon = document.createElement('img');
+    icon.className = 'feed-icon';
+    icon.src = `/static/feed-icons/${feed}.svg`;
+    icon.alt = '';
+    heading.append(icon, label);
+    card.appendChild(heading);
+
+    const name = document.createElement('span');
+    name.className = 'loaded-name';
+    if (spool) {
+        card.insertAdjacentHTML('beforeend', brandBadge(spoolBrand(spool)));
+        card.appendChild(createSpoolIcon(iconFill(spool), 46));
+        name.textContent = spoolName(spool);
+        name.title = name.textContent;
+
+        const details = document.createElement('span');
+        details.className = 'loaded-meta';
+        const color = colorLabel(spool.color_hex);
+        const summary = [...presetSummary(spool, true), color].join(' · ');
+        if (color.startsWith('#')) {
+            const swatch = document.createElement('span');
+            swatch.className = 'loaded-swatch';
+            swatch.style.backgroundColor = hexToRgba(spool.color_hex);
+            details.appendChild(swatch);
+        }
+        const material = document.createElement('span');
+        material.textContent = summary;
+        material.title = summary;
+        details.appendChild(material);
+        card.appendChild(details);
+    } else {
+        name.textContent = inUse ? 'Material not reported' : external ? 'Not reported' : 'Empty';
     }
+    card.appendChild(name);
 
-    const isNonRfid = spool.is_rfid === 0;
-    card.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
-
-    const mat = document.createElement('div');
-    mat.className = 'spool-card-material';
-    mat.textContent = spoolName(spool);
-    card.appendChild(mat);
-    card.insertAdjacentHTML('beforeend', brandBadge(spoolBrand(spool)));
-
-    const color = document.createElement('div');
-    color.className = 'spool-card-color';
-    color.textContent = [...presetSummary(spool, true), colorLabel(spool.color_hex)].join(' · ');
-    card.appendChild(color);
-    if (isNonRfid && !external) {
-        const norfid = document.createElement('div');
-        norfid.className = 'norfid-label';
-        norfid.textContent = 'Non-RFID';
-        card.appendChild(norfid);
+    const status = document.createElement('span');
+    status.className = 'loaded-status';
+    if (Number.isFinite(spool?.remaining_grams)) {
+        const weight = document.createElement('span');
+        weight.className = 'loaded-weight';
+        weight.textContent = quantity(spool.remaining_grams, ' g');
+        status.appendChild(weight);
     }
-    const weight = document.createElement('div');
-    weight.className = 'spool-card-weight' + (spool.is_low ? ' low' : '');
-    weight.textContent = quantity(spool.remaining_grams, 'g', 'Weight unknown');
-    card.appendChild(weight);
-    const pct = document.createElement('div');
-    pct.className = 'spool-card-percent';
-    pct.textContent = quantity(spool.remain_percent, '%', 'Remaining % unknown');
-    if (spool.remain_percent != null) {
-        const bar = document.createElement('div');
-        bar.className = 'progress-bar';
-        const fill = document.createElement('div');
-        fill.className = 'progress-bar-fill';
-        fill.style.width = spool.remain_percent + '%';
-        fill.style.background = hexToRgb(spool.color_hex);
-        bar.appendChild(fill);
-        pct.appendChild(bar);
-    }
-    card.appendChild(pct);
-    if (spool.is_low) {
-        const warn = document.createElement('div');
-        warn.className = 'low-indicator';
-        warn.textContent = 'LOW';
-        card.appendChild(warn);
-    }
-
-    if (spoolInUse(spool)) markInUse(card);
-
-    return card;
-}
-
-function createEmptyCard(slot, inUse) {
-    const card = document.createElement('div');
-    card.className = 'spool-card empty';
-
-    if (slot !== null) {
-        const badge = document.createElement('div');
-        badge.className = 'slot-badge';
-        badge.textContent = slot + 1;
-        card.appendChild(badge);
-    }
-
-    const label = document.createElement('div');
-    label.className = 'empty-label';
-    label.textContent = slot === null ? 'External spool not reported' : 'Empty';
-    if (inUse) label.textContent = slot === null ? 'Material and color not reported' : 'Material not reported';
-    card.appendChild(label);
-    if (inUse) markInUse(card);
-
+    if (inUse) status.insertAdjacentHTML('beforeend', '<span class="in-use-tag">In Use</span>');
+    if (spool?.is_low) status.insertAdjacentHTML('beforeend', '<span class="low-indicator">Low</span>');
+    if (spool?.is_rfid === 0 && !external) status.insertAdjacentHTML('beforeend', '<span class="norfid-label">Non-RFID</span>');
+    card.appendChild(status);
     return card;
 }
 
@@ -504,97 +431,76 @@ function createEmptyCard(slot, inUse) {
 
 function renderInventory(spools) {
     const grid = document.getElementById('inventory-grid');
-    grid.innerHTML = '';
-
-    if (spools.length === 0) {
+    const focusedId = grid.contains(document.activeElement) ? document.activeElement.dataset.trayUuid : null;
+    const rows = document.createDocumentFragment();
+    if (!spools.length) {
         grid.innerHTML = '<p class="loading">No spools tracked yet</p>';
         return;
     }
 
-    const sorted = sortSpools(spools.map(withPrinterSettings), currentSort);
+    const heading = document.createElement('div');
+    heading.className = 'inventory-row inventory-field-head';
+    heading.setAttribute('aria-hidden', 'true');
+    heading.innerHTML = '<span class="inventory-identity">Filament / color</span><span class="inventory-brand">Manufacturer</span>' +
+        '<span class="inventory-amount">Remaining</span><span class="inventory-position">Location</span><span class="inventory-seen">Last seen</span>';
+    rows.appendChild(heading);
 
-    sorted.forEach(spool => {
-        const card = document.createElement('div');
-        card.className = 'inv-card';
-        card.onclick = () => openDetail(spool.tray_uuid);
+    let focusTarget;
+    for (const spool of sortSpools(spools.map(withPrinterSettings), currentSort)) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'inventory-row inventory-spool';
+        row.dataset.trayUuid = spool.tray_uuid;
+        row.onclick = () => openDetail(spool.tray_uuid);
+        if (focusedId === spool.tray_uuid) focusTarget = row;
 
-        const isNonRfid = spool.is_rfid === 0;
-        const external = spool.source === 'external';
-        card.appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 52));
+        const color = colorLabel(spool.color_hex);
+        const name = spoolName(spool);
+        const summary = presetSummary(spool, true);
+        if (spool.is_rfid === 0 && spool.source !== 'external') summary.push('Non-RFID');
+        const brand = brandBadge(spoolBrand(spool));
+        const amsSlot = spool.is_active && spool.source !== 'external' &&
+            Number.isInteger(spool.last_ams_unit) && Number.isInteger(spool.last_tray_slot);
+        const location = amsSlot ? `AMS ${spool.last_ams_unit + 1}-${spool.last_tray_slot + 1}` : spoolStatus(spool);
+        row.innerHTML = `
+            <span class="inventory-identity">
+                <span class="inventory-name">${escapeHtml(name)}</span>
+                <span class="inventory-color"><span class="color-swatch" aria-hidden="true"></span>${escapeHtml([color, ...summary].join(' · '))}</span>
+            </span>
+            <span class="inventory-brand">${brand || '—'}</span>
+            <span class="inventory-amount"><span>${quantity(spool.remaining_grams, ' g', '—')}</span></span>
+            <span class="inventory-position"><span>${escapeHtml(location)}</span>
+                ${spoolInUse(spool) ? '<span class="inventory-in-use">In use</span>' : ''}
+                ${spool.is_low ? '<span class="inventory-low">Low stock</span>' : ''}
+            </span>
+            <span class="inventory-seen">${escapeHtml(timeAgo(spool.last_seen))}</span>`;
+        const swatch = row.querySelector('.color-swatch');
+        if (color.startsWith('#')) swatch.style.backgroundColor = color;
+        else swatch.hidden = true;
+        const amount = row.querySelector('.inventory-amount');
+        amount.title = weightSummary(spool);
+        amount.prepend(createSpoolIcon(iconFill(spool), 34));
+        row.querySelector('.inventory-seen').title = timestampLabel(spool.last_seen);
 
-        const info = document.createElement('div');
-        info.className = 'inv-card-info';
-
-        const name = document.createElement('div');
-        name.className = 'inv-card-name';
-        name.textContent = spoolName(spool);
-        info.appendChild(name);
-        const settings = presetSummary(spool, false);
-        if (settings.length) {
-            const profile = document.createElement('div');
-            profile.className = 'spool-card-color';
-            profile.textContent = settings.join(' · ');
-            info.appendChild(profile);
-        }
         if (mismatchedExternal(spool)) {
-            const current = statusData.external_spool;
-            const liveLabel = document.createElement('div');
-            liveLabel.className = 'spool-card-color';
-            liveLabel.textContent = ['Printer now', spoolName(current), ...presetSummary(current, true), colorLabel(current.color_hex)].join(' · ');
-            liveLabel.insertAdjacentHTML('beforeend', ' ' + brandBadge(printerBrand(current)));
-            info.appendChild(liveLabel);
+            const live = statusData.external_spool;
+            const current = document.createElement('span');
+            current.className = 'inventory-printer-setting';
+            current.textContent = ['Printer now', spoolName(live), ...presetSummary(live, true), colorLabel(live.color_hex)].join(' · ');
+            current.insertAdjacentHTML('beforeend', ' ' + brandBadge(printerBrand(live)));
+            row.querySelector('.inventory-identity').appendChild(current);
         }
-
-        const meta = document.createElement('div');
-        meta.className = 'inv-card-meta';
-        meta.insertAdjacentHTML('beforeend', brandBadge(spoolBrand(spool)));
-
-        const matBadge = document.createElement('span');
-        matBadge.className = 'material-badge ' + materialBadgeClass(spool.material_type);
-        matBadge.textContent = spool.material_type || '?';
-        meta.appendChild(matBadge);
-
-        const statusBadge = document.createElement('span');
-        statusBadge.className = 'status-badge ' + (spool.is_active ? 'active' : 'stored');
-        statusBadge.textContent = external && !spool.is_active ? 'Stored · External spool' : spoolStatus(spool);
-        meta.appendChild(statusBadge);
-
-        if (isNonRfid && !external) {
-            const norfidBadge = document.createElement('span');
-            norfidBadge.className = 'status-badge norfid';
-            norfidBadge.textContent = 'Non-RFID';
-            meta.appendChild(norfidBadge);
-        }
-
-        if (spoolInUse(spool)) {
-            const inUseBadge = document.createElement('span');
-            inUseBadge.className = 'in-use-tag';
-            inUseBadge.textContent = 'In Use';
-            meta.appendChild(inUseBadge);
-        }
-
-        info.appendChild(meta);
-
-        const weightLine = document.createElement('div');
-        weightLine.className = 'inv-card-weight';
-        weightLine.textContent = `${colorLabel(spool.color_hex)} · ${weightSummary(spool)}`;
-        info.appendChild(weightLine);
-
-        const timeLine = document.createElement('div');
-        timeLine.className = 'inv-card-time';
-        timeLine.textContent = 'Last seen: ' + timeAgo(spool.last_seen);
-        timeLine.title = timestampLabel(spool.last_seen);
-        info.appendChild(timeLine);
-
-        card.appendChild(info);
-        grid.appendChild(card);
-    });
+        rows.appendChild(row);
+    }
+    grid.replaceChildren(rows);
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
 }
 
 // ---- Render: Alerts Panel ----
 
 function renderAlertsPanel(alerts) {
     const list = document.getElementById('alerts-list');
+    document.getElementById('alert-count').textContent = String(alerts?.length || 0);
 
     if (!alerts || alerts.length === 0) {
         list.innerHTML = '<p class="alerts-empty">No low stock alerts</p>';
@@ -846,7 +752,7 @@ function renderSpoolInfo(spool) {
             ${detailGrid([['Material', live.material_type || 'Not reported'], ['Color', colorLabel(live.color_hex)], ...profileDetails(live)])}
             <h3 class="ams-unit-label">Tracked roll</h3>` : ''}
         ${detailGrid(details)}`;
-    panel.querySelector('#modal-spool-icon').appendChild(createSpoolIcon(spool.color_hex, iconFill(spool), 72));
+    panel.querySelector('#modal-spool-icon').appendChild(createSpoolIcon(spool.remain_percent, 64));
     const autoBrand = document.querySelector('#edit-manufacturer option[value=""]');
     if (autoBrand) {
         const automatic = printerBrand(spool);

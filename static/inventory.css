@@ -1,0 +1,218 @@
+.container,
+.header-inner {
+    max-width: 1920px;
+}
+
+.inventory-header {
+    position: relative;
+    gap: 8px 12px;
+    margin-bottom: 8px;
+}
+
+.inventory-header .section-title {
+    margin-right: auto;
+}
+
+.inventory-alerts summary {
+    padding: 4px 9px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+#alert-count {
+    font-variant-numeric: tabular-nums;
+}
+
+.inventory-alerts-content {
+    position: absolute;
+    z-index: 5;
+    top: calc(100% + 4px);
+    right: 0;
+    width: min(310px, 100%);
+    max-height: 65vh;
+    overflow-y: auto;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--card-bg);
+    color: var(--text-primary);
+}
+
+.inventory-list {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+}
+
+.inventory-row {
+    display: grid;
+    grid-template-columns: minmax(0, 2.3fr) minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 1fr) minmax(0, .7fr);
+    align-items: center;
+    gap: 4px 12px;
+    width: 100%;
+    padding: 3px 12px;
+    font-family: inherit;
+    line-height: 1.25;
+    text-align: left;
+}
+
+.inventory-field-head {
+    min-height: 28px;
+    background: var(--input-bg);
+    color: var(--text-secondary);
+    font-size: .76rem;
+    font-weight: 600;
+}
+
+.inventory-spool {
+    min-height: 42px;
+    margin: 0;
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: .85rem;
+    cursor: pointer;
+}
+
+.inventory-spool:hover,
+.inventory-spool:focus-visible {
+    background: var(--card-hover);
+}
+
+.inventory-spool:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
+.inventory-identity,
+.inventory-position {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.inventory-name {
+    font-weight: 600;
+}
+
+.inventory-color,
+.inventory-seen,
+.inventory-printer-setting {
+    color: var(--text-secondary);
+    font-size: .75rem;
+}
+
+.inventory-color .color-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    vertical-align: -.025em;
+    margin-right: 4px;
+    border: 1px solid var(--text-secondary);
+}
+
+.inventory-color .color-swatch[hidden] {
+    display: none;
+}
+
+.inventory-brand {
+    min-width: 0;
+}
+
+.inventory-spool .inventory-brand {
+    display: flex;
+    align-items: center;
+    color: var(--text-secondary);
+}
+
+.inventory-amount {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-variant-numeric: tabular-nums;
+}
+
+.inventory-amount > span {
+    white-space: nowrap;
+}
+
+.inventory-in-use,
+.inventory-low {
+    font-size: .75rem;
+    font-weight: 600;
+}
+
+.inventory-in-use {
+    color: var(--accent);
+}
+
+.inventory-low {
+    color: var(--warning);
+}
+
+@media (max-width: 680px) {
+    .inventory-row {
+        grid-template-columns: minmax(0, 1.55fr) minmax(78px, .95fr) minmax(63px, .85fr);
+        grid-template-areas: 'identity amount position' 'brand amount seen';
+        gap: 3px 6px;
+        padding: 5px 8px;
+    }
+
+    .inventory-identity { grid-area: identity; }
+    .inventory-brand { grid-area: brand; }
+    .inventory-amount { grid-area: amount; }
+    .inventory-position { grid-area: position; }
+    .inventory-seen { grid-area: seen; }
+    .inventory-spool .inventory-seen::before { content: 'Seen '; }
+
+    .inventory-field-head {
+        grid-template-areas: 'identity amount position';
+    }
+
+    .inventory-field-head .inventory-brand,
+    .inventory-field-head .inventory-seen {
+        display: none;
+    }
+
+    .inventory-amount {
+        gap: 3px;
+    }
+
+    .inventory-amount > span {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+}
+
+@media (max-width: 460px) {
+    .inventory-header {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .inventory-header .sort-controls {
+        grid-row: 2;
+        grid-column: 1 / -1;
+    }
+
+    .inventory-alerts {
+        grid-column: 2;
+        grid-row: 1;
+    }
+
+    .inventory-row {
+        font-size: .79rem;
+    }
+
+    .inventory-field-head {
+        font-size: .73rem;
+    }
+}

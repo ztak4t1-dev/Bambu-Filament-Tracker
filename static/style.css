@@ -1,8 +1,9 @@
 /* =============================================================================
-   Filament Tracker — Dark Theme Stylesheet
+   Filament Tracker
    ============================================================================= */
 
 :root {
+    color-scheme: dark;
     --bg: #121212;
     --card-bg: #1e1e1e;
     --card-hover: #2a2a2a;
@@ -14,9 +15,29 @@
     --danger: #F44336;
     --border: #333333;
     --input-bg: #161616;
+    --ring-track: #58695f;
     --radius: 16px;
     --radius-sm: 10px;
     --radius-pill: 999px;
+}
+
+
+@media (prefers-color-scheme: light) {
+    :root {
+        color-scheme: light;
+        --bg: #f4f6f5;
+        --card-bg: #fff;
+        --card-hover: #edf4ef;
+        --text-primary: #14221b;
+        --text-secondary: #506457;
+        --accent: #087741;
+        --accent-hover: #055d32;
+        --warning: #8a4b00;
+        --danger: #b32e31;
+        --border: #cbd7cf;
+        --input-bg: #f5f8f6;
+        --ring-track: #becbc2;
+    }
 }
 
 * {
@@ -37,14 +58,14 @@ body {
 .header {
     background: var(--card-bg);
     border-bottom: 3px solid var(--accent);
-    padding: 16px 24px;
+    padding: 10px clamp(12px, 2vw, 30px);
     position: sticky;
     top: 0;
     z-index: 100;
 }
 
 .header-inner {
-    max-width: 1400px;
+    max-width: 1920px;
     margin: 0 auto;
     display: flex;
     align-items: center;
@@ -365,47 +386,37 @@ body {
 
 /* ---- Spool Icon ---- */
 .spool-icon {
-    width: 72px;
-    height: 72px;
+    display: inline-grid;
+    place-items: center;
+    width: var(--ring-size);
+    height: var(--ring-size);
     border-radius: 50%;
     position: relative;
     flex-shrink: 0;
+    font-size: clamp(0.64rem, calc(var(--ring-size) * 0.28), 1.1rem);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    color: var(--text-primary);
 }
 
-.spool-icon.transparent::before {
+.spool-icon::before {
     content: '';
     position: absolute;
     inset: 0;
-    border-radius: 50%;
-    z-index: 0;
-    background-image:
-        linear-gradient(45deg, #444 25%, transparent 25%),
-        linear-gradient(-45deg, #444 25%, transparent 25%),
-        linear-gradient(45deg, transparent 75%, #444 75%),
-        linear-gradient(-45deg, transparent 75%, #444 75%);
-    background-size: 8px 8px;
-    background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+    border-radius: inherit;
+    background: conic-gradient(var(--accent) var(--ring-fill), var(--ring-track) 0);
+    mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 3px));
 }
 
-.spool-icon::after {
-    content: '';
-    position: absolute;
-    inset: 25%;
-    border-radius: 50%;
-    background: var(--card-bg);
-    z-index: 1;
-}
-
-.spool-icon.unmeasured::after {
-    content: '?';
-    display: grid;
-    place-items: center;
+.spool-icon.unmeasured {
     color: var(--text-secondary);
-    font-size: 0.85rem;
 }
 
-.spool-card:hover .spool-icon::after {
-    background: var(--card-hover);
+.spool-icon.unmeasured::before {
+    border: 2px dashed var(--ring-track);
+    background: transparent;
+    mask: none;
 }
 
 .spool-card-material {
@@ -823,15 +834,6 @@ body {
     align-items: center;
     gap: 16px;
     margin-bottom: 20px;
-}
-
-.modal-header .spool-icon {
-    width: 72px;
-    height: 72px;
-}
-
-.modal-header .spool-icon::after {
-    background: var(--card-bg);
 }
 
 .modal-title {

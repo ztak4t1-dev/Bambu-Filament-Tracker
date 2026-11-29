@@ -7,6 +7,8 @@
     <title>Filament Tracker</title>
     <link rel="icon" type="image/svg+xml" sizes="any" href="{{ url_for('static', filename='spool-ring.svg') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='loaded.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='inventory.css') }}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
@@ -44,52 +46,51 @@
 <main class="container">
     <!-- Currently Loaded -->
     <section class="ams-section">
-        <h2 class="section-title">Currently Loaded</h2>
+        <div class="loaded-heading">
+            <h2 class="section-title">Currently Loaded</h2>
+            <button type="button" id="change-external-spool" class="change-spool-btn">Change external spool</button>
+        </div>
         <div id="ams-container">
             <p class="loading">Loading...</p>
         </div>
     </section>
 
-    <!-- Two-column: Inventory + Alerts -->
-    <div class="main-columns">
-        <!-- All Spools (Left) -->
-        <section class="inventory-section">
-            <div class="inventory-header">
-                <h2 class="section-title">All Spools</h2>
-                <div class="sort-controls">
-                    <label for="sort-select">Sort:</label>
-                    <select id="sort-select">
-                        <option value="last_seen">Last Seen</option>
-                        <option value="weight_asc">Weight (Low to High)</option>
-                        <option value="weight_desc">Weight (High to Low)</option>
-                        <option value="percent_asc">% Remaining (Low to High)</option>
-                        <option value="percent_desc">% Remaining (High to Low)</option>
-                        <option value="material">Material Type</option>
-                        <option value="name">Name</option>
-                    </select>
+    <section class="inventory-section" aria-labelledby="inventory-heading">
+        <div class="inventory-header">
+            <h2 class="section-title" id="inventory-heading">All Spools</h2>
+            <div class="sort-controls">
+                <label for="sort-select">Sort:</label>
+                <select id="sort-select">
+                    <option value="last_seen">Last Seen</option>
+                    <option value="weight_asc">Weight (Low to High)</option>
+                    <option value="weight_desc">Weight (High to Low)</option>
+                    <option value="percent_asc">% Remaining (Low to High)</option>
+                    <option value="percent_desc">% Remaining (High to Low)</option>
+                    <option value="material">Material Type</option>
+                    <option value="name">Name</option>
+                </select>
+            </div>
+            <details class="inventory-alerts" id="alerts-panel">
+                <summary>Alerts <span id="alert-count"></span></summary>
+                <div class="inventory-alerts-content">
+                    <div class="threshold-setting">
+                        <label for="threshold-input">Low stock threshold:</label>
+                        <div class="threshold-input-row">
+                            <input type="number" id="threshold-input" min="0" step="10" value="150">
+                            <span class="threshold-unit">g</span>
+                            <button class="threshold-save-btn" id="threshold-save" title="Save">Save</button>
+                        </div>
+                    </div>
+                    <div id="alerts-list" class="alerts-list">
+                        <p class="alerts-empty">No low stock alerts</p>
+                    </div>
                 </div>
-            </div>
-            <div class="inventory-grid" id="inventory-grid">
-                <p class="loading">Loading...</p>
-            </div>
-        </section>
-
-        <!-- Alerts Panel (Right) -->
-        <aside class="alerts-panel" id="alerts-panel">
-            <h2 class="section-title">Alerts</h2>
-            <div class="threshold-setting">
-                <label for="threshold-input">Low stock threshold:</label>
-                <div class="threshold-input-row">
-                    <input type="number" id="threshold-input" min="0" step="10" value="150">
-                    <span class="threshold-unit">g</span>
-                    <button class="threshold-save-btn" id="threshold-save" title="Save">Save</button>
-                </div>
-            </div>
-            <div id="alerts-list" class="alerts-list">
-                <p class="alerts-empty">No low stock alerts</p>
-            </div>
-        </aside>
-    </div>
+            </details>
+        </div>
+        <div class="inventory-list" id="inventory-grid">
+            <p class="loading">Loading...</p>
+        </div>
+    </section>
     <footer class="asset-credits">
         <a href="{{ url_for('static', filename='brands/NOTICE.md') }}">Asset credits</a>
     </footer>
