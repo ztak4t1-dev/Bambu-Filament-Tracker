@@ -16,7 +16,8 @@ Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder 
 ## What's new in this fork
 
 - **External rolls in the inventory.** The X1 Carbon's external holder has its own card alongside the AMS slots. **Change external spool** records a fresh roll or remounts a previously stored one, preserving each roll's usage and mount history even when two rolls share a color and material.
-- **Printer presets and brands.** Both feeds show the reported color, material, filament preset and nozzle temperature limits. Spool details show the selected flow dynamics calibration profile when available. The dashboard recognizes manufacturer logos and lets you set a roll's brand manually.
+- **Spool colors and brands.** Open an AMS or external roll, pick a color or enter a hex code such as `#FF8800`, then select **Save Changes**. The override stays with that roll in Tracker. **Use printer color** restores automatic updates. Under **Spool brand**, filter the manufacturer list or select **Other** and optionally enter a name. **Automatic** follows the printer preset.
+- **Printer presets.** Both feeds show the material, filament preset and nozzle temperature limits. Spool details show the color reported by the printer and the selected flow dynamics calibration profile when available.
 - **AMS humidity.** The dashboard header shows first-generation AMS humidity on Bambu Studio's five levels, from A (driest) to E (most humid). Temperature is hidden for this model.
 - **Compact layout.** Spool rings show the remaining percentage or a question mark when it is unknown. Transparent Bambu Studio equipment icons distinguish the feeds. The inventory adapts to narrow screens, and long print names leave room for print progress. The browser tab uses the same spool-ring icon as the header.
 
@@ -237,6 +238,7 @@ sudo systemctl start filament-tracker
 ```
 FilamentTracker/
 ├── filament_tracker.py       # Main application (Flask + SQLite + AMS processing)
+├── filament_brands.py        # Manufacturer catalog used to populate SQLite
 ├── bambu_mqtt.py             # Shared MQTT module (printer state + callbacks)
 ├── get_credentials.py        # Bambu credential helper
 ├── config.example.py         # Configuration template

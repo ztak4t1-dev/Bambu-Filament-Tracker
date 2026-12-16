@@ -21,6 +21,7 @@ As a module (loaded by Bambu Progress Notification):
 
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -38,6 +39,7 @@ from typing import Optional, Dict, Any, List
 
 from flask import Flask, render_template, jsonify, request
 from bambu_mqtt import tray_profile
+from filament_brands import FILAMENT_BRANDS
 from filament_profiles import lookup_profile, studio_default_k
 import spool_print_usage
 
@@ -145,7 +147,13 @@ class FilamentTracker:
                     timestamp TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS spool_mount_history ON spool_mount_events(tray_uuid, id);
+
+                CREATE TABLE IF NOT EXISTS filament_brands (
+                    name TEXT PRIMARY KEY COLLATE NOCASE NOT NULL
+                );
             """)
+            conn.executemany("INSERT OR IGNORE INTO filament_brands(name) VALUES (?)",
+                             ((name,) for name in FILAMENT_BRANDS))
             # Add columns if upgrading from older schema
             _MIGRATION_COLUMNS = {
                 "is_rfid": "INTEGER DEFAULT 1",
@@ -161,6 +169,7 @@ class FilamentTracker:
                 "ams_baseline_at": "TEXT",
                 "ams_used_mg": "INTEGER NOT NULL DEFAULT 0",
                 "manual_manufacturer": "TEXT",
+                "manual_color_hex": "TEXT",
                 "filament_profile_id": "TEXT",
                 "pressure_advance_k": "REAL",
                 "calibration_index": "INTEGER",
@@ -599,14 +608,16 @@ class FilamentTracker:
         self._record_level(conn, before, row, now)
         level = self._spool_to_dict(row)
         if has_rfid and level['is_low'] and not row['low_alert_sent']:
-            self._trigger_low_alert(conn, tray_uuid, tray, level['remaining_grams'], level['spool_weight'], ams_id, tray_id)
+            self._trigger_low_alert(conn, tray_uuid, level, ams_id, tray_id)
         elif not level['is_low'] and row['low_alert_sent']:
             conn.execute("UPDATE spools SET low_alert_sent=0 WHERE tray_uuid=?", (tray_uuid,))
 
-    def _trigger_low_alert(self, conn, tray_uuid, tray, remaining_grams, spool_weight, ams_id, tray_id):
+    def _trigger_low_alert(self, conn, tray_uuid, level, ams_id, tray_id):
         """Send low filament alert via web UI and optionally FCM."""
-        material = tray.get("tray_type", "Unknown")
-        color = tray.get("tray_color", "FFFFFFFF")
+        material = level['material_type'] or "Unknown"
+        color = level['color_hex'] or "FFFFFFFF"
+        remaining_grams = level['remaining_grams']
+        spool_weight = level['spool_weight']
 
         conn.execute("UPDATE spools SET low_alert_sent = 1 WHERE tray_uuid = ?", (tray_uuid,))
 
@@ -667,7 +678,7 @@ class FilamentTracker:
                             "tray_uuid": r["tray_uuid"],
                             "source": r["source"],
                             "material": r["material_type"],
-                            "color": r["color_hex"],
+                            "color": level["color_hex"],
                             "remaining_grams": level['remaining_grams'],
                             "spool_weight": level['spool_weight'],
                             "tray_slot": r["last_tray_slot"],
@@ -812,8 +823,10 @@ class FilamentTracker:
 
         @app.route('/')
         def index():
+            with closing(tracker._get_conn()) as conn:
+                brands = [row['name'] for row in conn.execute("SELECT name FROM filament_brands ORDER BY name")]
             return render_template('index.html', test_mode=tracker.test_mode,
-                                   api_key=tracker.api_key)
+                                   api_key=tracker.api_key, brands=brands)
 
         @app.route('/api/spools')
         def api_spools():
@@ -924,6 +937,15 @@ class FilamentTracker:
                 if name is not None and (not isinstance(name, str) or len(name) > 80 or not name.isprintable()):
                     return jsonify({"error": "Manufacturer must be printable text of at most 80 characters"}), 400
                 updates['manual_manufacturer'] = name
+            if 'manual_color_hex' in data:
+                color = data['manual_color_hex']
+                if isinstance(color, str):
+                    color = color.strip() or None
+                if color is not None:
+                    if not isinstance(color, str) or not re.fullmatch(r'#?[0-9a-fA-F]{6}', color):
+                        return jsonify({"error": "Enter a color in #RRGGBB format"}), 400
+                    color = color.lstrip('#').upper()
+                updates['manual_color_hex'] = color
             for key, minimum, maximum in [('spool_weight', 1, 2147483647), ('remain_percent', 0, 100),
                                            ('remaining_grams', 0, 2147483647),
                                            ('weight_offset', -2147483647, 2147483647)]:
@@ -1105,6 +1127,9 @@ class FilamentTracker:
         self._add_profile_labels(d, mounted)
         for key in ('material_type', 'color_hex'):
             d[key] = d[key] or None
+        # Spool matching uses the original printer color in SQLite, even after a manual edit.
+        d['reported_color_hex'] = d['color_hex']
+        d['color_hex'] = d['manual_color_hex'] or d['reported_color_hex']
         d['reported_spool_weight'] = d['spool_weight'] or None
         d['reported_remain_percent'] = d['remain_percent']
         weight = d['manual_spool_weight'] if d['manual_spool_weight'] is not None else d['reported_spool_weight']

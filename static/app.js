@@ -109,7 +109,7 @@ function brandBadge(vendor) {
     if (!name) return '';
     const text = escapeHtml(name);
     const logo = BRAND_LOGOS.get(name.toLowerCase());
-    if (!logo) return `<span class="brand-badge">${text}</span>`;
+    if (!logo) return `<span class="brand-badge brand-text" title="${text}">${text}</span>`;
     const image = `<img src="/static/brands/${logo.file}" alt="${logo.symbol ? '' : text}">`;
     return `<span class="brand-badge brand-logo${logo.dark ? ' brand-dark' : ''}">${image}${logo.symbol ? text : ''}</span>`;
 }
@@ -310,7 +310,9 @@ function externalOnHolder(spools) {
 
 function mergePrinterSettings(spool, live) {
     const result = { ...spool, calibration_profile_name: live.calibration_profile_name ?? null };
-    for (const key of ['material_type', 'color_hex', 'filament_name', 'sub_brand', 'filament_profile_id',
+    result.reported_color_hex = live.color_hex ?? spool.reported_color_hex;
+    result.color_hex = spool.manual_color_hex || result.reported_color_hex;
+    for (const key of ['material_type', 'filament_name', 'sub_brand', 'filament_profile_id',
         'filament_profile_name', 'filament_profile_vendor', 'calibration_index',
         'nozzle_temp_min', 'nozzle_temp_max', 'bed_temp', 'diameter', 'drying_temp', 'drying_time']) {
         if (Object.hasOwn(live, key)) result[key] = live[key];
@@ -773,6 +775,13 @@ function renderSpoolInfo(spool) {
         const automatic = printerBrand(spool);
         autoBrand.textContent = automatic ? `Automatic (${automatic})` : 'Automatic (unknown)';
     }
+    const hex = document.getElementById('edit-color-hex');
+    if (hex) {
+        const reported = colorLabel(spool.reported_color_hex);
+        document.getElementById('printer-color').textContent = reported;
+        hex.placeholder = reported.startsWith('#') ? reported.slice(0, 7) : 'Automatic';
+        if (!hex.value) document.getElementById('edit-color').value = reported.startsWith('#') ? reported.slice(0, 7) : '#cccccc';
+    }
     const capacity = document.getElementById('edit-capacity');
     if (capacity) {
         capacity.placeholder = quantity(spool.reported_spool_weight, 'g', 'Unknown');
@@ -780,6 +789,69 @@ function renderSpoolInfo(spool) {
         document.getElementById('edit-percent').placeholder = quantity(spool.reported_remain_percent, '%', 'Unknown');
         document.getElementById('printer-remaining').textContent = quantity(spool.reported_remain_percent, '%');
     }
+}
+
+function setupBrandEditor(spool) {
+    const select = document.getElementById('edit-manufacturer');
+    const filter = document.getElementById('brand-filter');
+    const other = document.getElementById('edit-other-brand');
+    const options = document.getElementById('brand-options').content;
+    const group = select.querySelector('optgroup');
+    group.append(options.cloneNode(true));
+    select.value = spool.manual_manufacturer || '';
+    if (select.selectedIndex === -1) {
+        select.value = 'Other';
+        other.value = spool.manual_manufacturer;
+    }
+    other.hidden = select.value !== 'Other';
+
+    function filterBrands() {
+        const query = filter.value.trim().toLowerCase();
+        const selected = select.value;
+        const matches = Array.from(options.children).filter(option => option.value.toLowerCase().includes(query));
+        const choices = matches.map(option => option.cloneNode(true));
+        // Filtering should never change the saved selection on its own.
+        if (selected && selected !== 'Other' && !matches.some(option => option.value === selected)) {
+            choices.unshift(new Option(selected, selected));
+        }
+        group.replaceChildren(...choices);
+        group.label = query ? `Matches (${matches.length})` : 'Brands';
+        select.value = selected;
+        document.getElementById('brand-match-count').textContent = query
+            ? (matches.length ? matches.length + ' found' : 'No match · Choose Other') : '';
+    }
+    filter.addEventListener('input', filterBrands);
+    select.addEventListener('change', () => {
+        other.hidden = select.value !== 'Other';
+        if (filter.value) {
+            filter.value = '';
+            filterBrands();
+        }
+        if (!other.hidden) other.focus();
+    });
+}
+
+function setupColorEditor(spool) {
+    const picker = document.getElementById('edit-color');
+    const hex = document.getElementById('edit-color-hex');
+    const reset = document.getElementById('use-printer-color');
+    if (spool.manual_color_hex) hex.value = '#' + spool.manual_color_hex;
+    function syncPicker() {
+        const value = hex.value || hex.placeholder;
+        if (/^#?[0-9a-f]{6}$/i.test(value)) picker.value = '#' + value.slice(-6);
+        else if (!hex.value) picker.value = '#cccccc';
+        reset.disabled = !hex.value;
+    }
+    picker.addEventListener('input', () => {
+        hex.value = picker.value.toUpperCase();
+        reset.disabled = false;
+    });
+    hex.addEventListener('input', syncPicker);
+    reset.addEventListener('click', () => {
+        hex.value = '';
+        syncPicker();
+    });
+    syncPicker();
 }
 
 function renderModal(spool) {
@@ -797,7 +869,25 @@ function renderModal(spool) {
         </div>
         <div class="editable-field">
             <label for="edit-manufacturer">Spool brand</label>
-            <select id="edit-manufacturer"><option value="">Automatic</option></select>
+            <div class="brand-controls">
+                <input type="search" id="brand-filter" aria-label="Filter brands" placeholder="Filter brands" autocomplete="off">
+                <select id="edit-manufacturer">
+                    <option value="">Automatic</option>
+                    <option value="Other">Other</option>
+                    <optgroup label="Brands"></optgroup>
+                </select>
+            </div>
+            <span class="field-hint" id="brand-match-count" role="status"></span>
+            <input type="text" id="edit-other-brand" aria-label="Other brand name" maxlength="80" placeholder="Brand name (optional)" hidden>
+        </div>
+        <div class="editable-field">
+            <label for="edit-color-hex">Filament color</label>
+            <div class="color-controls">
+                <input type="color" id="edit-color" aria-label="Pick filament color">
+                <input type="text" id="edit-color-hex" pattern="#?[a-fA-F0-9]{6}" title="Enter a color like #FF8800" autocomplete="off" spellcheck="false">
+                <button type="button" id="use-printer-color">Use printer color</button>
+            </div>
+            <span class="field-hint">Printer color: <span id="printer-color"></span>. Changes apply in Tracker only.</span>
         </div>
         <div class="editable-field">
             <label for="edit-capacity">Full filament weight (g)</label>
@@ -874,14 +964,8 @@ function renderModal(spool) {
     }
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
-    const brandSelect = document.getElementById('edit-manufacturer');
-    const brandNames = new Set(BRAND_ARTWORK.map(brand => brand.name));
-    if (spool.manual_manufacturer) brandNames.add(spool.manual_manufacturer);
-    for (const name of [...brandNames].sort((a, b) => a.localeCompare(b))) {
-        brandSelect.add(new Option(name, name));
-    }
-    brandSelect.value = spool.manual_manufacturer || '';
-
+    setupBrandEditor(spool);
+    setupColorEditor(spool);
     renderSpoolInfo(withPrinterSettings(spool));
     renderUsageHistory(spool);
 }
@@ -906,10 +990,15 @@ async function saveSpool(spool) {
     if (saveButton.disabled) return;
     const payload = {};
     const name = document.getElementById('edit-name').value;
-    const selectedBrand = document.getElementById('edit-manufacturer').value || null;
+    const brand = document.getElementById('edit-manufacturer').value;
+    const selectedBrand = brand === 'Other' ? document.getElementById('edit-other-brand').value.trim() || 'Other' : brand || null;
+    const hex = document.getElementById('edit-color-hex');
+    if (!hex.reportValidity()) return;
+    const color = hex.value.replace(/^#/, '').toUpperCase() || null;
     const notes = document.getElementById('edit-notes').value;
     if (name !== (spool.custom_name || '')) payload.custom_name = name;
     if (selectedBrand !== (spool.manual_manufacturer ?? null)) payload.manual_manufacturer = selectedBrand;
+    if (color !== (spool.manual_color_hex ?? null)) payload.manual_color_hex = color;
     if (notes !== (spool.notes || '')) payload.notes = notes;
     for (const [id, key, previous, empty] of [
         ['edit-capacity', 'spool_weight', spool.manual_spool_weight ?? null, null],

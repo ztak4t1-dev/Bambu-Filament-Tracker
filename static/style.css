@@ -245,6 +245,13 @@ body {
     vertical-align: middle;
 }
 
+.brand-text {
+    display: inline-block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .brand-logo {
     background: #fff;
     color: #161a1b;
@@ -907,6 +914,64 @@ body {
 .editable-field textarea {
     resize: vertical;
     min-height: 60px;
+}
+
+.brand-controls,
+.color-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 8px;
+}
+
+.color-controls {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+}
+
+.brand-controls > *,
+.color-controls > * {
+    min-width: 0;
+    min-height: 38px;
+}
+
+#edit-other-brand {
+    margin-top: 8px;
+}
+
+#brand-match-count:empty {
+    display: none;
+}
+
+#edit-color {
+    height: 100%;
+    padding: 3px;
+    cursor: pointer;
+}
+
+#edit-color-hex {
+    font-variant-numeric: tabular-nums;
+    padding-inline: 8px;
+}
+
+#use-printer-color {
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--accent);
+    background: var(--input-bg);
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+#use-printer-color:disabled {
+    color: var(--text-secondary);
+    cursor: default;
+}
+
+@media (max-width: 440px) {
+    .brand-controls { grid-template-columns: minmax(0, 1fr); }
+    .color-controls { grid-template-columns: 44px minmax(0, 1fr); }
+    #use-printer-color { grid-column: 1 / -1; }
 }
 
 .field-hint {

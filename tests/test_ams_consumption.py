@@ -57,6 +57,26 @@ class AmsConsumptionTest(unittest.TestCase):
                 "started_at": (self.origin + timedelta(minutes=start)).isoformat(),
                 "finished_at": (self.origin + timedelta(minutes=end)).isoformat()}
 
+    def test_manual_color_keeps_slot_identity_and_usage(self):
+        self.patch(0, remaining_grams=80)
+        before = self.detail(0)
+        self.patch(0, manual_color_hex='ff8800', manual_manufacturer='My filament')
+        self.patch(6, manual_color_hex='000000')
+        self.start_tracker()
+        self.inventory(0, tray_type="PLA", tray_color="333333FF")
+        self.inventory(6, tray_type="PLA", tray_color="EEEEEEFF", tray_uuid="112233", tray_weight=1000, remain=60)
+        current = self.detail(0)
+        self.assertEqual(1, current['is_active'])
+        self.assertEqual('FF8800', current['color_hex'])
+        self.assertEqual('My filament', current['manual_manufacturer'])
+        self.assertEqual('333333FF', self.detail(5)['color_hex'])
+        self.assertEqual('000000', self.detail(6)['color_hex'])
+        self.assertEqual('EEEEEEFF', self.patch(6, manual_color_hex=None).get_json()['color_hex'])
+        for key in ('history', 'baseline_at', 'remaining_grams'):
+            self.assertEqual(before[key], current[key])
+        alerts = self.api.get('/api/alerts').get_json()
+        self.assertEqual('FF8800', next(a['color'] for a in alerts if a['tray_uuid'] == self.ids[0]))
+
     def test_same_color_multicolor_print_replay_and_reweigh(self):
         self.patch(0, remaining_grams=100, spool_weight=None)
         self.patch(5, remain_percent=80, spool_weight=500)

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from bambu_mqtt import BambuMQTTClient
+from filament_brands import FILAMENT_BRANDS
 from filament_tracker import FilamentTracker
 
 
@@ -141,6 +142,8 @@ class ExternalInventoryTest(unittest.TestCase):
                 ALTER TABLE spools DROP COLUMN external_pending;
                 ALTER TABLE spools DROP COLUMN source;
                 ALTER TABLE spools DROP COLUMN manual_manufacturer;
+                ALTER TABLE spools DROP COLUMN manual_color_hex;
+                DROP TABLE filament_brands;
                 DROP TABLE spool_mount_events;
                 INSERT INTO spools (tray_uuid, material_type, color_hex, spool_weight,
                                     first_seen, last_seen, custom_name, remain_percent)
@@ -153,6 +156,12 @@ class ExternalInventoryTest(unittest.TestCase):
         before = self.api.get('/api/spools/original').get_json()
         self.assertEqual(('ams', 'Keep me', 100), (before['source'], before['custom_name'], before['remaining_grams']))
         self.assertIsNone(before['manual_manufacturer'])
+        self.assertIsNone(before['manual_color_hex'])
+        self.assertEqual('010101FF', before['color_hex'])
+        with closing(sqlite3.connect(self.db)) as conn:
+            brands = [row[0] for row in conn.execute("SELECT name FROM filament_brands")]
+        self.assertCountEqual(FILAMENT_BRANDS, brands)
+        self.assertIn('SK本舗', self.api.get('/').get_data(as_text=True))
         self.assertEqual(100, before['history'][0]['remaining_grams'])
         self.report(vt_tray={'tray_type': 'ASA', 'tray_color': '010101FF'})
         self.assertEqual(2, len(self.inventory()))
@@ -183,6 +192,34 @@ class ExternalInventoryTest(unittest.TestCase):
         for blank in ('  ', None):
             edit({lookup: 'eSUN'})
             self.assertIsNone(edit({lookup: blank}).get_json()[lookup])
+
+    def test_manual_color_survives_sync_and_follows_the_external_roll(self):
+        tray = {'tray_type': 'PETG', 'tray_color': '112233FF'}
+        self.report(vt_tray=tray)
+        roll = self.holder()['tray_uuid']
+        route = '/api/spools/' + roll
+        original = self.api.get(route).get_json()
+        self.assertEqual(403, self.api.patch(route, json={'manual_color_hex': '000000'}).status_code)
+        for color in ('#FFF', 'GG0000', 'abc12345', '#', 0, [], True):
+            response = self.api.patch(route, json={'manual_color_hex': color, 'notes': 'ignored'}, headers=self.headers)
+            self.assertEqual(400, response.status_code)
+        self.assertEqual(original, self.api.get(route).get_json())
+        self.api.patch(route, json={'manual_color_hex': '#11aa22', 'manual_manufacturer': 'Other'}, headers=self.headers)
+        self.start_tracker()
+        self.report(vt_tray=tray)
+        self.assertTrue(self.holder()['inventory_matches'])
+        self.assertEqual('112233FF', self.holder()['color_hex'])
+        edited = self.api.get(route).get_json()
+        self.assertEqual('11AA22', edited['color_hex'])
+        self.assertEqual('112233FF', edited['reported_color_hex'])
+        self.assertEqual('Other', edited['manual_manufacturer'])
+        self.assertEqual(original['history'], edited['history'])
+        fresh = self.replace(expected_tray_uuid=roll).get_json()
+        self.assertIsNone(fresh['manual_color_hex'])
+        self.assertEqual('112233FF', fresh['color_hex'])
+        self.assertEqual('11AA22', self.replace(tray_uuid=roll).get_json()['color_hex'])
+        restored = self.api.patch(route, json={'manual_color_hex': None}, headers=self.headers).get_json()
+        self.assertEqual('112233FF', restored['color_hex'])
 
     def test_external_weight_offset_and_usage_samples(self):
         self.report(gcode_state='RUNNING', subtask_name='tray fixture', ams={'tray_now': '254'},
