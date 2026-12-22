@@ -62,6 +62,11 @@ class FilamentTracker:
                  low_alert_grams=150, low_alert_fcm=True, test_mode=False,
                  api_key=''):
         self.bridge = bridge
+        # Notifications can replace self.bridge later. Keep the original MQTT owner
+        # so that a resync always targets the connection feeding this inventory.
+        self._sync_client = bridge if not test_mode and all(
+            callable(getattr(bridge, method, None)) for method in ('sync_status', 'request_sync')
+        ) else None
         self._calibrations = getattr(bridge, 'calibration_profiles', None)
         self.port = port
         self.host = host
@@ -88,6 +93,8 @@ class FilamentTracker:
         self._print_usage = spool_print_usage.PrintUsageRecorder(self._get_conn, self._db_lock)
         if bridge and hasattr(bridge, 'on_report'):
             bridge.on_report(lambda report: self._print_usage.observe(report, self._confirmed_feed()))
+            if hasattr(bridge, 'on_report_gap'):
+                bridge.on_report_gap(self._reset_live_state)
             if hasattr(bridge, 'on_connect'):
                 bridge.on_connect(self._reset_connection)
         if bridge and hasattr(bridge, 'on_external_spool'):
@@ -441,11 +448,20 @@ class FilamentTracker:
             self._refresh_alerts()
         return applied
 
-    def _reset_connection(self):
+    def _reset_live_state(self):
+        # Keep the saved mounts and history. A sparse first report can contain
+        # only temperatures, without the job or the currently selected feed.
         self._print_usage.reset_connection()
-        with self._db_lock, closing(self._get_conn()) as conn, conn:
+        with self._db_lock:
+            self._tray_now = -1
             self._external_reported = False
             self._live_external = {}
+            for unit in self._ams_info.values():
+                unit.update(temp=None, humidity=None, humidity_index=None)
+
+    def _reset_connection(self):
+        self._reset_live_state()
+        with self._db_lock, closing(self._get_conn()) as conn, conn:
             now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
             conn.execute("UPDATE ams_slot_mounts SET removed_at=?, interrupted=1 WHERE removed_at IS NULL", (now,))
             conn.execute("""UPDATE ams_print_slots SET interrupted=1
@@ -805,6 +821,8 @@ class FilamentTracker:
             )
             response.headers['X-Content-Type-Options'] = 'nosniff'
             response.headers['X-Frame-Options'] = 'SAMEORIGIN'
+            if request.path.startswith('/api/'):
+                response.headers['Cache-Control'] = 'no-store'
             return response
 
         tracker = self
@@ -1011,6 +1029,36 @@ class FilamentTracker:
                 finally:
                     conn.close()
 
+        def sync_status():
+            if tracker._sync_client is not None:
+                return tracker._sync_client.sync_status()
+            return {
+                "state": "test" if tracker.test_mode else "unavailable",
+                "supported": False, "pending": False, "retry_after": 0,
+                "last_report_at": None, "last_ams_at": None, "age_seconds": None,
+            }
+
+        @app.route('/api/resync', methods=['POST'])
+        def api_resync():
+            auth_error = require_api_key()
+            if auth_error:
+                return auth_error
+            if not isinstance(request.get_json(silent=True), dict):
+                return jsonify(ok=False, error="Expected a JSON object"), 400
+            if tracker._sync_client is None:
+                return jsonify(ok=False, error="Printer resync is unavailable.", sync=sync_status()), 503
+            # Capture the server time before queuing. The printer may reply before
+            # this HTTP request completes. Only a newer inventory proves receipt.
+            requested_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+            action = tracker._sync_client.request_sync()
+            sync = sync_status()
+            if action == 'cooldown':
+                return (jsonify(ok=False, error="Please wait before requesting another update.", sync=sync),
+                        429, {'Retry-After': str(max(1, sync['retry_after']))})
+            if action not in ('requested', 'reconnecting'):
+                return jsonify(ok=False, error="Could not request a printer update.", sync=sync), 503
+            return jsonify(ok=True, action=action, requested_at=requested_at, sync=sync), 202
+
         @app.route('/api/status')
         def api_status():
             status = {
@@ -1021,6 +1069,7 @@ class FilamentTracker:
                 "nozzle_temp": 0,
                 "bed_temp": 0,
                 "test_mode": tracker.test_mode,
+                "sync": sync_status(),
                 "ams_info": {},
                 "external_spool": None,
             }
@@ -1048,6 +1097,12 @@ class FilamentTracker:
                 })
             status["ams_info"] = {str(k): v for k, v in tracker._ams_info.items()}
             status["tray_now"] = tracker._tray_now
+            if status["sync"]["supported"]:
+                # 'connected' retains its original broker-level meaning for older
+                # clients. A cached feed must not light up as currently selected.
+                status["connected"] = status["sync"]["mqtt_connected"]
+                if status["sync"]["state"] != 'connected' or not status["sync"]["feed_confirmed"]:
+                    status["tray_now"] = -1
             with tracker._db_lock, closing(tracker._get_conn()) as conn:
                 mounted = tracker._mounted_external(conn)
                 fields = ('material_type', 'color_hex', 'filament_name', 'sub_brand', 'filament_profile_id',

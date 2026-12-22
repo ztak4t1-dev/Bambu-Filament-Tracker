@@ -6,7 +6,7 @@
     {% if api_key %}<meta name="api-key" content="{{ api_key }}">{% endif %}
     <title>Filament Tracker</title>
     <link rel="icon" type="image/svg+xml" sizes="any" href="{{ url_for('static', filename='spool-ring.svg') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='sync1') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='loaded.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='inventory.css') }}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -26,9 +26,22 @@
             {% endif %}
         </div>
         <div class="header-status">
-            <div>
-                <span class="status-dot disconnected" id="status-dot"></span>
-                <span id="status-label">Connecting...</span>
+            <div class="sync-control">
+                <div class="sync-readout">
+                    <div role="status">
+                        <span class="status-dot waiting" id="status-dot"></span>
+                        <span id="status-label">Connecting...</span>
+                    </div>
+                    <span id="report-age"></span>
+                </div>
+                <button type="button" id="resync" aria-label="Resync" aria-describedby="sync-message"
+                        title="Request a fresh printer and AMS report" disabled>
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                         stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M20 15a8.5 8.5 0 0 1-14 3l-3-4"/>
+                    </svg>
+                    <span id="resync-label">Resync</span>
+                </button>
             </div>
             <div id="ams-env" class="ams-env"></div>
             <div class="print-progress" id="print-info" style="display:none;">
@@ -40,6 +53,7 @@
             </div>
         </div>
     </div>
+    <p id="sync-message" role="status" aria-atomic="true"></p>
 </header>
 
 <!-- Main Content -->
@@ -47,7 +61,7 @@
     <!-- Currently Loaded -->
     <section class="ams-section">
         <div class="loaded-heading">
-            <h2 class="section-title">Currently Loaded</h2>
+            <h2 class="section-title" id="loaded-title">Currently Loaded</h2>
             <button type="button" id="change-external-spool" class="change-spool-btn">Change external spool</button>
         </div>
         <div id="ams-container">
@@ -105,6 +119,6 @@
 </div>
 
 <script src="{{ url_for('static', filename='brand-catalog.js') }}"></script>
-<script src="{{ url_for('static', filename='app.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='sync1') }}"></script>
 </body>
 </html>

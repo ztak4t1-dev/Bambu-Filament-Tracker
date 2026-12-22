@@ -98,6 +98,74 @@ body {
     align-items: center;
     gap: 16px;
     font-size: 0.9rem;
+    max-width: 100%;
+    flex-wrap: wrap;
+    row-gap: 6px;
+}
+
+.sync-control {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-variant-numeric: tabular-nums;
+}
+
+.sync-readout {
+    line-height: 1.3;
+    min-width: 108px;
+}
+
+#report-age {
+    color: var(--text-secondary);
+    font-size: .75rem;
+}
+
+#resync {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-primary);
+    background: var(--input-bg);
+    font: inherit;
+    font-size: .8rem;
+    cursor: pointer;
+}
+
+#resync:enabled:hover {
+    background: var(--card-hover);
+    border-color: var(--accent);
+}
+
+#resync:disabled {
+    color: var(--text-secondary);
+    cursor: default;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    #resync[aria-busy="true"] svg { animation: resync-spin 1.4s linear infinite; }
+    @keyframes resync-spin { to { transform: rotate(360deg); } }
+}
+
+#sync-message {
+    max-width: 1920px;
+    margin: 0 auto;
+    text-align: right;
+    font-size: .8rem;
+}
+
+#sync-message:not(:empty) {
+    margin-top: 6px;
+}
+
+@media (max-width: 680px) {
+    .header-inner { gap: 8px; }
+    .header-title h1 { font-size: 1.15rem; }
+    .header-status { width: 100%; justify-content: space-between; column-gap: 8px; }
+    #sync-message { text-align: left; }
+    #resync { min-height: 40px; }
 }
 
 .status-dot {
@@ -106,10 +174,12 @@ body {
     border-radius: 50%;
     display: inline-block;
     margin-right: 4px;
+    background: var(--warning);
 }
 
 .status-dot.connected { background: var(--accent); }
-.status-dot.disconnected { background: var(--danger); }
+.status-dot.disconnected,
+.status-dot.offline { background: var(--danger); }
 
 .print-progress {
     display: flex;
@@ -1166,19 +1236,13 @@ body {
     border-radius: 4px;
 }
 
-.header-status {
-    max-width: 100%;
-    flex-wrap: wrap;
-    row-gap: 6px;
-}
-
 .print-progress {
     min-width: 0;
     max-width: 100%;
 }
 
 #print-job-name {
-    max-width: 48ch;
+    max-width: clamp(100px, 18vw, 48ch);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

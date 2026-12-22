@@ -17,11 +17,12 @@ Usage:
 
 import json
 import ssl
+import threading
 import time
 import logging
 import re
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Callable, List
 
 import paho.mqtt.client as mqtt
@@ -198,6 +199,10 @@ def tray_profile(tray, has_rfid=False):
 class PrinterState:
     """Tracks current printer state from MQTT messages."""
     def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Clear session data while preserving references held by other consumers."""
         self.gcode_state: str = "UNKNOWN"
         self.stg_cur: int = -1          # current preparation stage
         self.progress: int = 0
@@ -258,6 +263,14 @@ class BambuMQTTClient:
     react to data without managing the MQTT connection themselves.
     """
 
+    STALE_AFTER_SECONDS = 180
+    RESPONSE_TIMEOUT_SECONDS = 30
+    MANUAL_COOLDOWN_SECONDS = 10
+    SILENCE_RETRY_SECONDS = 300
+    MAX_SILENCE_RETRY_SECONDS = 1800
+    NETWORK_RETRY_SECONDS = 2
+    MAX_NETWORK_RETRY_SECONDS = 120
+
     def __init__(self, mqtt_server: str, mqtt_port: int, user_id: str,
                  access_token: str, printer_serial: str):
         self.state = PrinterState()
@@ -269,11 +282,31 @@ class BambuMQTTClient:
         self._access_token = access_token
         self.calibration_profiles = CalibrationProfiles(self._request_calibration)
 
+        # The network loop owns all MQTT operations. HTTP threads only read this
+        # snapshot and signal a request, including while the broker is offline.
+        self._sync_lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._running = False
+        self._connected_at = None
+        self._received_report = False
+        self._feed_confirmed = False
+        self._last_report = None
+        self._last_report_at = None
+        self._last_ams_at = None
+        self._pending_until = 0
+        self._manual_after = 0
+        self._probe_after = 0
+        self._reconnect_at = None
+        self._reconnect_after = 0
+        self._silence_retry = self.SILENCE_RETRY_SECONDS
+
         # Callback lists
         self._on_print_update_cbs: List[Callable] = []
         self._on_ams_data_cbs: List[Callable] = []
         self._on_external_spool_cbs: List[Callable] = []
         self._on_report_cbs: List[Callable] = []
+        self._on_gap_cbs: List[Callable] = []
         self._on_connect_cbs: List[Callable] = []
         self._on_disconnect_cbs: List[Callable] = []
 
@@ -295,6 +328,10 @@ class BambuMQTTClient:
         """Receive each print report after its inventory and printer state updates."""
         self._on_report_cbs.append(callback)
 
+    def on_report_gap(self, callback: Callable):
+        """Clear volatile observations before processing the first report after silence."""
+        self._on_gap_cbs.append(callback)
+
     def on_connect(self, callback: Callable):
         """Register callback: called with no args when MQTT connects successfully."""
         self._on_connect_cbs.append(callback)
@@ -303,10 +340,109 @@ class BambuMQTTClient:
         """Register callback: called with (reason_code) on MQTT disconnect."""
         self._on_disconnect_cbs.append(callback)
 
+    # -- Printer status and synchronization --
+
+    def _silent(self, now):
+        last = self._last_report if self._received_report else self._connected_at
+        return last is not None and now - last >= self.STALE_AFTER_SECONDS
+
+    def sync_status(self):
+        """Report transport and telemetry separately. Only elapsed times use monotonic time."""
+        with self._sync_lock:
+            now = time.monotonic()
+            connected = self._connected_at is not None
+            if not connected:
+                state = 'reconnecting' if self._running else 'disconnected'
+            elif self._silent(now):
+                state = 'stale'
+            else:
+                state = 'connected' if self._received_report else 'waiting'
+            return {
+                'supported': True, 'state': state, 'mqtt_connected': connected,
+                'last_report_at': self._last_report_at, 'last_ams_at': self._last_ams_at,
+                'age_seconds': int(now - self._last_report) if self._last_report is not None else None,
+                'stale_after_seconds': self.STALE_AFTER_SECONDS,
+                'feed_confirmed': state == 'connected' and self._feed_confirmed,
+                'pending': now < self._pending_until,
+                'retry_after': max(0, math.ceil(self._manual_after - now)),
+            }
+
+    def request_sync(self):
+        """Queue one full-state request, or wake an offline connection's retry timer."""
+        with self._sync_lock:
+            now = time.monotonic()
+            if now < self._manual_after:
+                return 'cooldown'
+            self._manual_after = now + self.MANUAL_COOLDOWN_SECONDS
+            self._pending_until = now + self.RESPONSE_TIMEOUT_SECONDS
+            self._wake.set()
+            return 'requested' if self._connected_at is not None else 'reconnecting'
+
+    def _observe_telemetry(self, report, updated):
+        # Exclude command replies (including calibration tables) and empty envelopes.
+        # Idle machines may send only a fan, temperature or Wi-Fi delta.
+        command = report.get('command')
+        if command not in (None, 'push_status'):
+            return
+        ams = report.get('ams') or {}
+        if not (updated or ams or 'vt_tray' in report or 'vir_slot' in report or 'wifi_signal' in report):
+            metadata = {'command', 'sequence_id', 'msg', 'result', 'reason', 'error', 'error_code'}
+            if command != 'push_status' or not report.keys() - metadata:
+                return
+        units = ams.get('ams')
+        inventory = isinstance(units, list) and any(
+            isinstance(unit, dict) and isinstance(unit.get('tray'), list) for unit in units)
+        with self._sync_lock:
+            now = time.monotonic()
+            if self._silent(now):
+                self._feed_confirmed = False
+            if 'tray_now' in ams:
+                self._feed_confirmed = ams['tray_now'] is not None
+            self._last_report = now
+            self._last_report_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+            self._received_report = True
+            if inventory:
+                self._last_ams_at = self._last_report_at
+                self._pending_until = 0
+            self._probe_after = now + self.STALE_AFTER_SECONDS
+            self._reconnect_at = None
+            self._reconnect_after = 0
+            self._silence_retry = self.SILENCE_RETRY_SECONDS
+
+    def _watchdog(self):
+        """Return True when the network owner should end a silent MQTT session."""
+        with self._sync_lock:
+            now = time.monotonic()
+            if self._connected_at is None or self._stopping.is_set():
+                return False
+            if self._reconnect_at is not None and now >= self._reconnect_at:
+                # A switched-off printer must not cause a login loop. Preserve this
+                # backoff across successful broker connections until telemetry resumes.
+                self._reconnect_at = None
+                self._reconnect_after = now + self._silence_retry
+                self._silence_retry = min(self._silence_retry * 2, self.MAX_SILENCE_RETRY_SECONDS)
+                return True
+            if now >= self._probe_after:
+                self._probe_after = now + self.STALE_AFTER_SECONDS
+                if now >= self._reconnect_after:
+                    self._reconnect_at = now + self.RESPONSE_TIMEOUT_SECONDS
+            elif not self._wake.is_set():
+                return False
+            self._wake.clear()
+        self.request_push_all()
+        return False
+
     # -- MQTT handlers --
 
     def _handle_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code == 0 or str(reason_code) == "Success":
+            self.state.reset()
+            with self._sync_lock:
+                self._connected_at = time.monotonic()
+                self._received_report = self._feed_confirmed = False
+                self._probe_after = self._connected_at + self.STALE_AFTER_SECONDS
+                self._reconnect_at = None
+                self._wake.clear()  # The startup pushall also serves an offline request.
             self.calibration_profiles.reset()
             logger.info("=" * 50)
             logger.info("Connected to Bambu MQTT successfully!")
@@ -327,6 +463,9 @@ class BambuMQTTClient:
             logger.error(f"Bambu MQTT connection failed with code: {reason_code}")
 
     def _handle_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        with self._sync_lock:
+            self._connected_at = None
+            self._pending_until = 0
         self.calibration_profiles.reset()
         if reason_code != 0:
             logger.warning(f"Disconnected from Bambu MQTT (rc={reason_code}). Will reconnect...")
@@ -349,14 +488,28 @@ class BambuMQTTClient:
 
     def _handle_message(self, client, userdata, msg):
         try:
+            topic = f"device/{self.printer_serial}/report"
+            if getattr(msg, 'topic', topic) != topic or getattr(msg, 'retain', False):
+                return
             raw = msg.payload.decode()
             if len(raw) < 10:
                 return
 
             payload = json.loads(raw)
 
-            if "print" in payload:
+            if isinstance(payload, dict) and isinstance(payload.get("print"), dict):
                 print_data = payload["print"]
+                # The first packet after a stall can be a temperature delta. Do
+                # not combine it with a job or feed from before the outage.
+                if self._received_report and self._silent(time.monotonic()):
+                    self.state.reset()
+                    with self._sync_lock:
+                        self._received_report = self._feed_confirmed = False
+                    for cb in self._on_gap_cbs:
+                        try:
+                            cb()
+                        except Exception:
+                            logger.exception("Report gap callback error")
                 try:
                     self.calibration_profiles.observe(print_data)
                 except Exception:
@@ -394,6 +547,8 @@ class BambuMQTTClient:
                         cb(print_data)
                     except Exception:
                         logger.exception("Print report callback error")
+
+                self._observe_telemetry(print_data, updated)
 
         except json.JSONDecodeError:
             logger.error("Failed to parse MQTT message")
@@ -500,7 +655,7 @@ class BambuMQTTClient:
     def request_push_all(self):
         """Request full state dump from printer."""
         if not self.mqtt_client:
-            return
+            return False
         topic = f"device/{self.printer_serial}/request"
         payload = json.dumps({
             "pushing": {
@@ -508,8 +663,19 @@ class BambuMQTTClient:
                 "command": "pushall"
             }
         })
-        self.mqtt_client.publish(topic, payload)
-        logger.info("Requested full state from printer")
+        try:
+            result = self.mqtt_client.publish(topic, payload)
+            sent = result.rc == mqtt.MQTT_ERR_SUCCESS
+            if not sent:
+                logger.warning("Full state request failed (rc=%s)", result.rc)
+        except (OSError, ValueError, RuntimeError):
+            logger.exception("Could not request full printer state")
+            sent = False
+        with self._sync_lock:
+            self._pending_until = time.monotonic() + self.RESPONSE_TIMEOUT_SECONDS if sent else 0
+        if sent:
+            logger.info("Requested full state from printer")
+        return sent
 
     # -- Connection --
 
@@ -533,11 +699,49 @@ class BambuMQTTClient:
         self.mqtt_client.on_message = self._handle_message
         self.mqtt_client.on_subscribe = self._handle_subscribe
 
-        logger.info(f"Connecting to {self._mqtt_server}:{self._mqtt_port}...")
-        self.mqtt_client.connect(self._mqtt_server, self._mqtt_port, keepalive=60)
-        self.mqtt_client.loop_forever()
+        # Keep connection attempts, network I/O and deliberate reconnects on
+        # this thread. Each loop() services MQTT keepalive and returns within
+        # one second when idle, even if the broker keeps answering pings.
+        client = self.mqtt_client
+        delay = self.NETWORK_RETRY_SECONDS
+        with self._sync_lock:
+            self._running = True
+        try:
+            while not self._stopping.is_set():
+                self._wake.clear()
+                try:
+                    logger.info("Connecting to %s:%s...", self._mqtt_server, self._mqtt_port)
+                    rc = client.connect(self._mqtt_server, self._mqtt_port, keepalive=60)
+                    started = time.monotonic()
+                    while rc == mqtt.MQTT_ERR_SUCCESS and not self._stopping.is_set():
+                        rc = client.loop(timeout=1.0)
+                        if rc != mqtt.MQTT_ERR_SUCCESS:
+                            break
+                        if self._connected_at is None:
+                            if time.monotonic() - started >= self.RESPONSE_TIMEOUT_SECONDS:
+                                logger.warning("Broker did not acknowledge connection")
+                                break
+                        elif time.monotonic() - self._connected_at >= self.RESPONSE_TIMEOUT_SECONDS:
+                            delay = self.NETWORK_RETRY_SECONDS
+                        if self._watchdog():
+                            logger.warning("Printer still silent after full state request. Reconnecting.")
+                            break
+                except OSError as exc:
+                    logger.warning("MQTT connection failed: %s", exc)
+                finally:
+                    # Some socket failures return an error without a disconnect callback.
+                    with self._sync_lock:
+                        self._connected_at = None
+                    client.disconnect()
+                if not self._stopping.is_set():
+                    self._wake.wait(delay)
+                    delay = min(delay * 2, self.MAX_NETWORK_RETRY_SECONDS)
+        finally:
+            with self._sync_lock:
+                self._running = False
+                self._pending_until = 0
 
     def disconnect(self):
-        """Disconnect from MQTT."""
-        if self.mqtt_client:
-            self.mqtt_client.disconnect()
+        """Stop the network owner, including any pending retry."""
+        self._stopping.set()
+        self._wake.set()

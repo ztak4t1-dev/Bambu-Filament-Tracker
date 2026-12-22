@@ -15,11 +15,22 @@ Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder 
 
 ## What's new in this fork
 
+- **Printer sync.** The header shows when Tracker last heard from the printer. Select **Resync** to request a new report. Tracker also checks for stalled updates in the background, even when the dashboard is closed.
 - **External rolls in the inventory.** The X1 Carbon's external holder has its own card alongside the AMS slots. **Change external spool** records a fresh roll or remounts a previously stored one, preserving each roll's usage and mount history even when two rolls share a color and material.
 - **Spool colors and brands.** Open an AMS or external roll, pick a color or enter a hex code such as `#FF8800`, then select **Save Changes**. The override stays with that roll in Tracker. **Use printer color** restores automatic updates. Under **Spool brand**, filter the manufacturer list or select **Other** and optionally enter a name. **Automatic** follows the printer preset.
 - **Printer presets.** Both feeds show the material, filament preset and nozzle temperature limits. Spool details show the color reported by the printer and the selected flow dynamics calibration profile when available.
 - **AMS humidity.** The dashboard header shows first-generation AMS humidity on Bambu Studio's five levels, from A (driest) to E (most humid). Temperature is hidden for this model.
 - **Compact layout.** Spool rings show the remaining percentage or a question mark when it is unknown. Transparent Bambu Studio equipment icons distinguish the feeds. The inventory adapts to narrow screens, and long print names leave room for print progress. The browser tab uses the same spool-ring icon as the header.
+
+### Refreshing printer and AMS data
+
+Use **Resync** when the slots or the **In Use** badge disagree with the printer. Tracker asks the printer for a full status report over the existing connection. This leaves the print running and does not load or unload filament. If the connection is down, the button requests an earlier connection attempt. Wait for **New AMS report received** and check the slots. The button has a 10-second cooldown, and the dashboard waits up to 30 seconds for an AMS inventory report.
+
+**In Use** follows the feed reported by the printer, including while idle. Loading a roll into an AMS slot does not necessarily select it for printing. If you deleted a roll, a new report with its RFID or material can recreate the inventory entry. Deleted history and manual settings do not return.
+
+After three minutes without printer data, Tracker shows **Stale**, keeps the last reported inventory visible and hides **In Use**. It requests a full report automatically. If the printer stays silent for another 30 seconds, Tracker reconnects to Bambu Cloud and requests the state again. During a prolonged outage, it spaces out reconnect attempts to avoid repeatedly signing in while the printer is off. The **Connected** indicator requires printer data from the current connection.
+
+An interrupted connection can leave gaps in print tracking. When the roll used throughout a print cannot be verified, Tracker may skip the automatic weight deduction. Check the remaining weight after an outage.
 
 ### How remaining weight is tracked
 
@@ -197,7 +208,8 @@ The config file format is the same in both projects, so you can copy `config.py`
 | GET | `/api/spools/<id>/history` | Usage history for a spool |
 | PATCH | `/api/spools/<id>` | Update spool metadata and weight settings. Use `remaining_grams` for a weighed non-RFID AMS spool. |
 | DELETE | `/api/spools/<id>` | Delete a spool and its history |
-| GET | `/api/status` | Printer connection status |
+| GET | `/api/status` | Broker connection and printer state. See `sync.state`, `sync.last_report_at` and `sync.last_ams_at` for freshness. |
+| POST | `/api/resync` | Send `{}` as JSON. Returns 202 when queued, 429 during cooldown or 503 in test mode or with an unsupported bridge. Supply `X-API-Key` if configured. |
 | GET | `/api/alerts` | Active low-stock alerts |
 | DELETE | `/api/alerts/<id>` | Dismiss an alert |
 | GET | `/api/settings/alert_threshold` | Current alert threshold |

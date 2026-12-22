@@ -12,6 +12,13 @@ let statusData = {};
 let amsInfo = {};
 let trayNow = -1;
 let currentSort = 'last_seen';
+let loadVersion = 0;
+let polling = false;
+let syncStatus = { state: 'waiting' };
+let syncObservedAt = 0;
+let sendingResync = false;
+let awaitingAms = null;
+let messageTimer;
 
 // ---- Helpers ----
 
@@ -214,29 +221,31 @@ function sortSpools(spools, sortKey) {
 
 // ---- API ----
 
-async function fetchJSON(url) {
-    const res = await fetch(url);
+async function fetchJSON(url, signal) {
+    const res = await fetch(url, { signal, cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
 }
 
 async function loadAll() {
+    const version = ++loadVersion;
+    polling = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    const signal = controller.signal;
     try {
         const [spools, status, alerts, settings] = await Promise.all([
-            fetchJSON('/api/spools'),
-            fetchJSON('/api/status'),
-            fetchJSON('/api/alerts'),
-            fetchJSON('/api/settings/alert_threshold'),
+            fetchJSON('/api/spools', signal),
+            fetchJSON('/api/status', signal),
+            fetchJSON('/api/alerts', signal),
+            fetchJSON('/api/settings/alert_threshold', signal),
         ]);
+        if (version !== loadVersion) return;
         spoolsData = spools;
         statusData = status;
         amsInfo = status.ams_info || {};
-        trayNow = (status.connected || status.test_mode) ? (status.tray_now ?? -1) : -1;
-        renderHeader(status);
-        renderAMS(spools);
-        renderInventory(spools);
+        setPrinterStatus(status.sync);
         renderAlertsPanel(alerts);
-        refreshOpenSpool(spools);
 
         // Sync threshold input (only if user isn't focused on it)
         const input = document.getElementById('threshold-input');
@@ -244,26 +253,134 @@ async function loadAll() {
             input.value = settings.alert_threshold_grams;
         }
     } catch (err) {
+        if (version !== loadVersion) return;
+        showTrackerOffline();
         console.error('Failed to load data:', err);
+    } finally {
+        clearTimeout(timer);
+        if (version === loadVersion) polling = false;
     }
 }
 
 // ---- Render: Header ----
 
-function renderHeader(status) {
-    const dot = document.getElementById('status-dot');
-    const label = document.getElementById('status-label');
-    const printInfo = document.getElementById('print-info');
+const SYNC_LABELS = {
+    connected: 'Connected', waiting: 'Waiting', stale: 'Stale', reconnecting: 'Reconnecting',
+    disconnected: 'Disconnected', test: 'Test mode', unavailable: 'Unavailable', offline: 'Tracker offline',
+};
 
-    if (status.connected || status.test_mode) {
-        dot.className = 'status-dot connected';
-        label.textContent = 'Connected';
-    } else {
-        dot.className = 'status-dot disconnected';
-        label.textContent = 'Disconnected';
+function syncMessage(text, duration = 0) {
+    clearTimeout(messageTimer);
+    const message = document.getElementById('sync-message');
+    message.textContent = text;
+    if (duration) messageTimer = setTimeout(() => { message.textContent = ''; }, duration);
+}
+
+function reportAge(seconds) {
+    if (seconds < 60) return seconds + 's';
+    if (seconds < 3600) return Math.floor(seconds / 60) + 'm';
+    if (seconds < 86400) return Math.floor(seconds / 3600) + 'h';
+    return Math.floor(seconds / 86400) + 'd';
+}
+
+function updateSyncControls() {
+    const elapsed = Math.max(0, Math.floor((Date.now() - syncObservedAt) / 1000));
+    const { age_seconds, retry_after, supported, pending, state } = syncStatus;
+    const age = document.getElementById('report-age');
+    age.textContent = Number.isFinite(age_seconds) ? 'Updated ' + reportAge(age_seconds + elapsed) + ' ago'
+        : state === 'test' ? 'Sample data' : supported ? 'No report yet' : '';
+
+    if (awaitingAms?.deadline && Date.now() >= awaitingAms.deadline) {
+        // Allow another attempt, but still acknowledge a late report on the next poll.
+        awaitingAms.deadline = null;
+        syncMessage('No new AMS report yet. Check the printer connection and try again.', 15000);
     }
+    const cooldown = Math.max(0, (retry_after || 0) - elapsed);
+    const button = document.getElementById('resync');
+    const busy = sendingResync || !!awaitingAms?.deadline || (supported && pending);
+    button.disabled = !supported || busy || cooldown > 0;
+    button.setAttribute('aria-busy', String(!!busy));
+    document.getElementById('resync-label').textContent = busy ? 'Resyncing…'
+        : supported && cooldown ? 'Resync (' + cooldown + 's)' : 'Resync';
+}
 
-    if (status.gcode_state === 'RUNNING' && status.job_name) {
+async function requestResync() {
+    if (document.getElementById('resync').disabled) return;
+    sendingResync = true;
+    awaitingAms = null;
+    updateSyncControls();
+    syncMessage('Requesting a printer update…');
+    ++loadVersion; // Ignore polls that started before the request.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+        const response = await fetch('/api/resync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+            body: '{}',
+            signal: controller.signal,
+        });
+        const result = await response.json();
+        if (response.ok && result.ok) {
+            awaitingAms = { requestedAt: result.requested_at, deadline: Date.now() + 30000 };
+            syncMessage(result.action === 'reconnecting'
+                ? 'Reconnecting to the printer. Waiting for an AMS report…'
+                : 'Update requested. Waiting for an AMS report…');
+        } else {
+            syncMessage(result.error || 'Unable to request a printer update.', 15000);
+        }
+        if (result.sync) setPrinterStatus(result.sync, false);
+    } catch (err) {
+        showTrackerOffline();
+        syncMessage('Could not confirm the request. Check the Tracker connection.', 15000);
+    } finally {
+        clearTimeout(timer);
+        sendingResync = false;
+        updateSyncControls();
+        await loadAll();
+    }
+}
+
+function setPrinterStatus(sync, hasInventory = true) {
+    // An embedded bridge may expose connection state without supporting resync.
+    if (!sync || sync.state === 'unavailable') {
+        const state = statusData.test_mode ? 'test' : statusData.connected ? 'connected' : 'disconnected';
+        sync = { state, supported: false };
+    }
+    syncStatus = sync;
+    syncObservedAt = Date.now();
+    const live = sync.state === 'connected' || sync.state === 'test';
+    // Only a poll includes both the new selection and the inventory.
+    if (live && !hasInventory) return;
+    if (awaitingAms && live && sync.last_ams_at && utcDate(sync.last_ams_at) > utcDate(awaitingAms.requestedAt)) {
+        awaitingAms = null;
+        syncMessage('New AMS report received.', 7000);
+    }
+    renderPrinterStatus(live);
+}
+
+function showTrackerOffline() {
+    // Keep the last observation time, the saved inventory and any open edits.
+    syncStatus = { ...syncStatus, state: 'offline', supported: false };
+    renderPrinterStatus(false);
+}
+
+function renderPrinterStatus(live) {
+    const status = statusData;
+    trayNow = live && syncStatus.feed_confirmed !== false ? (status.tray_now ?? -1) : -1;
+    document.getElementById('loaded-title').textContent = live ? 'Currently Loaded' : 'Last reported';
+    document.getElementById('status-dot').className = 'status-dot ' + syncStatus.state;
+    const label = document.getElementById('status-label');
+    if (label.textContent !== SYNC_LABELS[syncStatus.state]) label.textContent = SYNC_LABELS[syncStatus.state];
+    document.getElementById('report-age').title = syncStatus.last_report_at
+        ? 'Last printer report: ' + timestampLabel(syncStatus.last_report_at) : '';
+    updateSyncControls();
+    renderAMS(spoolsData);
+    renderInventory(spoolsData);
+    refreshOpenSpool(spoolsData);
+
+    const printInfo = document.getElementById('print-info');
+    if (live && status.gcode_state === 'RUNNING' && status.job_name) {
         printInfo.style.display = 'flex';
         document.getElementById('print-job-name').textContent = status.job_name;
         document.getElementById('print-percent').textContent = status.progress + '%';
@@ -274,7 +391,7 @@ function renderHeader(status) {
 
     // AMS environment (temp & humidity)
     const envContainer = document.getElementById('ams-env');
-    const info = status.ams_info || {};
+    const info = live ? amsInfo : {};
     const keys = Object.keys(info).sort();
     if (keys.length === 0) {
         envContainer.innerHTML = '';
@@ -499,7 +616,7 @@ function renderInventory(spools) {
             const live = statusData.external_spool;
             const current = document.createElement('span');
             current.className = 'inventory-printer-setting';
-            current.textContent = ['Printer now', spoolName(live), ...presetSummary(live, true), colorLabel(live.color_hex)].join(' · ');
+            current.textContent = ['Printer setting', spoolName(live), ...presetSummary(live, true), colorLabel(live.color_hex)].join(' · ');
             current.insertAdjacentHTML('beforeend', ' ' + brandBadge(printerBrand(live)));
             row.querySelector('.inventory-identity').appendChild(current);
         }
@@ -698,6 +815,7 @@ function refreshOpenSpool(spools) {
     }
     const spool = spools.find(s => s.tray_uuid === panel.dataset.trayUuid);
     if (spool) renderSpoolInfo(withPrinterSettings(spool));
+    else panel.textContent = 'Spool no longer in inventory.';
 }
 
 function positiveQuantity(value, unit) {
@@ -1125,7 +1243,9 @@ function drawUsageChart(readings) {
 
 document.addEventListener('DOMContentLoaded', () => {
     loadAll();
-    setInterval(loadAll, POLL_INTERVAL);
+    setInterval(() => { if (!sendingResync && !polling) loadAll(); }, POLL_INTERVAL);
+    setInterval(updateSyncControls, 1000);
+    document.getElementById('resync').addEventListener('click', requestResync);
 
     // Sort control
     document.getElementById('sort-select').addEventListener('change', (e) => {
