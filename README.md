@@ -1,6 +1,6 @@
 # Filament Tracker
 
-Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder from a local web dashboard. The tracker reads the selected feed over Bambu Cloud MQTT, matches completed prints against Bambu Cloud's usage estimates, and keeps each roll's history in SQLite. This project is a fork of [EBTEAM3's Filament Tracker](https://github.com/EBTEAM3/Bambu-Filament-Tracker).
+Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder from a local web dashboard. The tracker reads the selected feed over Bambu Cloud MQTT, matches completed and interrupted prints against Bambu Cloud's usage estimates, and keeps each roll's history in SQLite. This project is a fork of [EBTEAM3's Filament Tracker](https://github.com/EBTEAM3/Bambu-Filament-Tracker).
 
 ## Screenshots
 
@@ -30,7 +30,7 @@ Use **Resync** when the slots or the **In Use** badge disagree with the printer.
 
 After three minutes without printer data, Tracker shows **Stale**, keeps the last reported inventory visible and hides **In Use**. It requests a full report automatically. If the printer stays silent for another 30 seconds, Tracker reconnects to Bambu Cloud and requests the state again. During a prolonged outage, it spaces out reconnect attempts to avoid repeatedly signing in while the printer is off. The **Connected** indicator requires printer data from the current connection.
 
-An interrupted connection can leave gaps in print tracking. When the roll used throughout a print cannot be verified, Tracker may skip the automatic weight deduction. Check the remaining weight after an outage.
+An interrupted connection can leave gaps in print tracking. If the printer is still printing from the same untagged AMS roll after a reconnect, open the roll's **Usage History** and select **Confirm same roll** when available. Only confirm if the roll stayed in that slot throughout the gap. A new gap requires another confirmation.
 
 ### How remaining weight is tracked
 
@@ -45,6 +45,12 @@ The 1,000 g starting value is an estimate of the filament alone. Existing invent
 Remaining weight is displayed to the nearest gram. For example, starting at 100 g and using an estimated 0.98 g leaves **99 g** on screen. The tracker checks the cloud record against the feeds it observed and counts each matched estimate once. Reweighing a roll sets a new starting point for subsequent prints.
 
 Each roll also supports a custom name, notes, a usage chart and low-stock alerts. The dashboard can run in test mode with sample data or share an MQTT connection with [Bambu Progress Notification](https://github.com/EBTEAM3/Bambu-Progress-Notification).
+
+### Interrupted prints
+
+When a print fails or is canceled, Tracker saves the last usable progress reading. For a single verified feed, it multiplies the planned grams from Bambu Cloud by that percentage and records a **Partial estimate** once the cloud history arrives. For example, 25% of a 120 g plan gives 30 g. Progress can differ from actual extrusion. A pause leaves the job open.
+
+Open the roll's **Usage History** to check the result. For an eligible untagged roll, choose **Edit usage** to correct the estimate or **Set usage** to record a missing amount. Enter the total grams used by that print on that roll. Tracker applies only the difference and preserves later prints. A new weighing supersedes older usage. Tracker skips automatic partial deductions for ambiguous or multi-roll jobs, missing plans, unconfirmed gaps and missing progress. Older records without progress can be corrected manually.
 
 ## Requirements
 
@@ -206,6 +212,8 @@ The config file format is the same in both projects, so you can copy `config.py`
 | GET | `/api/spools/active` | Spools currently in the AMS or on the external holder |
 | GET | `/api/spools/<id>` | Spool detail with usage history |
 | GET | `/api/spools/<id>/history` | Usage history for a spool |
+| POST | `/api/spools/<id>/print-usage/<job_id>` | Replace this print's usage with `grams`. Include the row's `timestamp` and current `estimated_grams` as `expected_grams` (null if unset). |
+| POST | `/api/spools/<id>/print-usage/<job_id>/confirm-roll` | Confirm an untagged AMS roll across a connection gap during a running print. Include the row's `timestamp`. |
 | PATCH | `/api/spools/<id>` | Update spool metadata and weight settings. Use `remaining_grams` for a weighed non-RFID AMS spool. |
 | DELETE | `/api/spools/<id>` | Delete a spool and its history |
 | GET | `/api/status` | Broker connection and printer state. See `sync.state`, `sync.last_report_at` and `sync.last_ams_at` for freshness. |

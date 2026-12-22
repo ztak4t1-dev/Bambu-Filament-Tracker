@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import Mock, patch
 
-from cloud_print_usage import external_estimates, print_estimates
+from cloud_print_usage import external_estimates, interrupted_estimates, print_estimates, start_sync
 
 
 class CloudTaskTest(unittest.TestCase):
@@ -89,3 +90,56 @@ class CloudTaskTest(unittest.TestCase):
                        {"repetitions": 3}, {"useAms": None}, {"useAms": False}]:
             with self.subTest(fields=fields):
                 self.assertEqual(self.ams_rows([2], [{"ams": 2, "weight": 10}], **fields), [])
+
+    def test_interrupted_ams_carries_full_planned_grams_only(self):
+        task = {**self.task, "status": "3", "useAms": True, "progress": 25, "weight": 120,
+                "amsMapping": [-1, "1", 1], "amsDetailMapping": [{"ams": 1, "weight": 119.25},
+                                                               {"ams": "1", "weight": 0.75}]}
+        self.assertEqual([], list(print_estimates([task], "printer")))
+        plan, = interrupted_estimates([task], "printer")
+        self.assertEqual({"cancelled": True, "task_id": 101, "title": "Clip", "ams_grams": {1: 120},
+                          "started_at": task["startTime"], "finished_at": task["endTime"]}, plan)
+        fallback, = interrupted_estimates([{**task, "amsDetailMapping": []}], "printer")
+        self.assertEqual({**plan, "single_slot_fallback": True}, fallback)
+
+    def test_interrupted_external_requires_unambiguous_external_mapping(self):
+        task = {**self.task, "status": 3}
+        for fields in [{}, {"useAms": True, "amsMapping": [255]}]:
+            with self.subTest(fields=fields):
+                plan, = interrupted_estimates([{**task, **fields}], "printer")
+                self.assertEqual(0.98, plan["grams"])
+                self.assertIs(plan["cancelled"], True)
+        for fields in [{"amsDetailMapping": []}, {"amsMapping": [0]}, {"useAms": True},
+                       {"useAms": None}, {"amsDetailMapping": [{"ams": 255, "weight": 0.5}]}]:
+            with self.subTest(fields=fields):
+                self.assertEqual([], list(interrupted_estimates([{**task, **fields}], "printer")))
+
+    def test_interrupted_plan_rejects_invalid_identity_and_ambiguous_weights(self):
+        task = {**self.task, "status": 3, "useAms": True, "weight": 100, "amsMapping": [1],
+                "amsDetailMapping": [{"ams": 1, "weight": 100}]}
+        for fields in [
+            {"deviceId": "other"}, {"status": 2}, {"status": 4}, {"skipObjects": [5]},
+            {"repetitions": 2}, {"repetitions": True}, {"startTime": None}, {"endTime": ""},
+            {"id": None}, {"id": False}, {"id": 0}, {"id": " 0 "}, {"id": -1}, {"id": ""},
+            {"amsMapping": [1, 3]}, {"amsMapping": [1, 255]}, {"amsMapping": [False]},
+            {"amsMapping": [], "amsDetailMapping": [{"ams": 1, "weight": 100}, {"ams": 2, "weight": 0}]},
+            {"amsDetailMapping": [{"ams": 1, "weight": 95}, {"ams": 1}]},
+            {"amsDetailMapping": [{"ams": 1, "weight": float("inf")}]},
+            {"weight": float("nan")}, {"weight": True}, {"weight": -2}, {"weight": 0},
+            {"weight": 110}, {"weight": 99}, {"weight": 10 ** 400}, {"weight": None, "amsDetailMapping": []},
+        ]:
+            with self.subTest(fields=fields):
+                self.assertEqual([], list(interrupted_estimates([{**task, **fields}], "printer")))
+
+    def test_sync_orders_both_plan_types_in_one_batch(self):
+        hits = [self.task, {**self.task, "status": 3, "id": 100, "endTime": "2026-10-21T19:09:00Z"}]
+        tracker = Mock()
+        tracker.has_pending_prints.return_value = True
+        tracker.apply_print_estimates.return_value = 2
+        with patch("cloud_print_usage.read_tasks", return_value=hits), patch("cloud_print_usage.threading.Thread") as thread:
+            stop = start_sync(tracker, "us.mqtt.bambulab.com", "printer", "unused")
+            with patch.object(stop, "wait", side_effect=lambda _: stop.set()):
+                thread.call_args.kwargs["target"]()
+        tracker.apply_print_estimates.assert_called_once()
+        plans, = tracker.apply_print_estimates.call_args.args
+        self.assertEqual([(100, True), (101, False)], [(p["task_id"], p.get("cancelled", False)) for p in plans])

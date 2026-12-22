@@ -1167,8 +1167,14 @@ body {
     overflow: auto;
 }
 
+#usage-feedback:not(:empty) {
+    margin-top: 8px;
+    font-size: .8rem;
+}
+
 .usage-table {
     width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
     font-size: 0.77rem;
     text-align: left;
@@ -1183,6 +1189,83 @@ body {
 
 .usage-table th {
     color: var(--text-secondary);
+}
+
+.usage-table th:nth-child(2) { width: 33%; }
+.usage-table th:nth-child(3) { width: 18%; }
+.usage-table td > span { display: block; }
+.usage-table td > span + span { color: var(--text-secondary); }
+
+.usage-table button,
+.usage-editor input {
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--text-primary);
+    padding: 5px 8px;
+    font: inherit;
+}
+
+.usage-table button {
+    cursor: pointer;
+}
+
+.usage-table button[data-index] {
+    margin-top: 4px;
+}
+
+.usage-table button[type="submit"],
+.usage-table button:enabled:hover {
+    border-color: var(--accent);
+    background: var(--card-hover);
+}
+
+.usage-table button:disabled {
+    opacity: .55;
+    cursor: default;
+}
+
+.usage-editor {
+    display: grid;
+    gap: 4px;
+    background: var(--input-bg);
+    border-radius: 8px;
+    padding: 9px;
+}
+
+.usage-editor > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.usage-editor input {
+    width: 7rem;
+    font-size: .9rem;
+}
+
+.usage-editor span:empty { display: none; }
+#usage-hint { color: var(--text-secondary); }
+
+@media (max-width: 520px) {
+    .usage-table, .usage-table tbody { display: block; }
+    .usage-table thead { position: absolute; clip-path: inset(50%); }
+    .usage-table tr {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px 10px;
+        border-bottom: 1px solid var(--border);
+        padding: 8px 0;
+    }
+    .usage-table td { padding: 0; border: 0; }
+    .usage-table td[colspan] { grid-column: 1 / -1; }
+    .usage-table td:nth-child(2) { grid-area: 1 / 2 / 3; }
+    .usage-table .usage-unknown { display: none; }
+    .usage-table .usage-remaining { color: var(--text-secondary); }
+    .usage-table .usage-remaining::before { content: 'Remaining '; }
+    .usage-table td:nth-child(4) { grid-column: 1 / -1; }
+    .usage-table td:nth-child(4) > span { display: inline; margin-right: 5px; }
+    .usage-editor input { font-size: 1rem; }
 }
 
 .history-paging:not([hidden]) {

@@ -435,7 +435,7 @@ class FilamentTracker:
         return self.apply_print_estimates(task for task in tasks if 'ams_grams' not in task)
 
     def apply_print_estimates(self, tasks):
-        """Reconcile each mapped, completed task in one atomic inventory update."""
+        """Reconcile completed and interrupted jobs in one atomic inventory update."""
         with self._db_lock, closing(self._get_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             applied = 0
@@ -464,7 +464,7 @@ class FilamentTracker:
         with self._db_lock, closing(self._get_conn()) as conn, conn:
             now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
             conn.execute("UPDATE ams_slot_mounts SET removed_at=?, interrupted=1 WHERE removed_at IS NULL", (now,))
-            conn.execute("""UPDATE ams_print_slots SET interrupted=1
+            conn.execute("""UPDATE ams_print_slots SET interrupted=1, confirmed_at=NULL
                             WHERE job_id IN (SELECT id FROM spool_print_jobs WHERE open=1)""")
 
     # =========================================================================
@@ -918,13 +918,56 @@ class FilamentTracker:
                         (tray_uuid,)
                     ).fetchall()
                     spool["history"] = [tracker._history_to_dict(h) for h in history]
-                    spool["print_usage"] = spool_print_usage.for_spool(conn, tray_uuid)
+                    spool["print_usage"] = spool_print_usage.for_spool(conn, tray_uuid, spool)
                     spool["events"] = [dict(event) for event in conn.execute("""
                         SELECT event_type, timestamp FROM spool_mount_events WHERE tray_uuid = ? ORDER BY id DESC
                     """, (tray_uuid,))]
                     return jsonify(spool)
                 finally:
                     conn.close()
+
+        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>', defaults={'confirm_roll': False})
+        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>/confirm-roll', defaults={'confirm_roll': True})
+        def api_print_usage(tray_uuid, job_id, confirm_roll):
+            auth_error = require_api_key()
+            if auth_error:
+                return auth_error
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict) or not isinstance(data.get('timestamp'), str):
+                return jsonify(error="The original print timestamp is required."), 400
+            if not confirm_roll:
+                grams = data.get('grams')
+                if (type(grams) not in (float, int) or not 0 <= grams <= 100000
+                        or round(grams, 3) != grams or 'expected_grams' not in data):
+                    return jsonify(error="Enter grams from 0 to 100000 with up to three decimal places."), 400
+            with tracker._db_lock, closing(tracker._get_conn()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
+                if not row:
+                    return jsonify(error="Spool not found."), 404
+                spool = tracker._spool_to_dict(row)
+                entry = next((e for e in spool_print_usage.for_spool(conn, tray_uuid, spool)
+                              if e['job_id'] == job_id and e['timestamp'] == data['timestamp']), None)
+                if not entry:
+                    return jsonify(error="This print was not found on this roll. Reopen its history."), 409
+                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                if confirm_roll:
+                    if not entry['can_confirm_roll']:
+                        return jsonify(error="This print no longer needs confirmation or the roll changed."), 409
+                    slot = row['last_ams_unit'] * 4 + row['last_tray_slot']
+                    if (tracker._confirmed_feed() != slot or tracker._print_usage.state != 'RUNNING'
+                            or (tracker._sync_client and not tracker._sync_client.sync_status()['feed_confirmed'])):
+                        return jsonify(error="Wait for the printer to report this slot in use."), 409
+                    conn.execute("""UPDATE ams_print_slots SET interrupted=0, confirmed_at=?
+                                    WHERE job_id=? AND slot=? AND tray_uuid=?""", (now, job_id, slot, tray_uuid))
+                else:
+                    if not entry['can_adjust'] or data['expected_grams'] != entry['estimated_grams']:
+                        return jsonify(error="The estimate or roll changed. Reopen its history and verify the usage."), 409
+                    if not spool_print_usage.adjust_usage(conn, spool, entry, round(grams * 1000), now,
+                                                          tracker._record_level):
+                        return jsonify(error="Usage exceeds the available filament on this roll."), 400
+            tracker._refresh_alerts()
+            return jsonify(ok=True)
 
         @app.route('/api/spools/<tray_uuid>/history')
         def api_spool_history(tray_uuid):

@@ -19,6 +19,7 @@ let syncObservedAt = 0;
 let sendingResync = false;
 let awaitingAms = null;
 let messageTimer;
+let refreshUsageHistory = null;
 
 // ---- Helpers ----
 
@@ -791,6 +792,7 @@ async function openDetail(trayUuid) {
 }
 
 function closeModal() {
+    refreshUsageHistory = null;
     document.getElementById('modal-overlay').classList.remove('open');
 }
 
@@ -814,8 +816,10 @@ function refreshOpenSpool(spools) {
         return;
     }
     const spool = spools.find(s => s.tray_uuid === panel.dataset.trayUuid);
-    if (spool) renderSpoolInfo(withPrinterSettings(spool));
-    else panel.textContent = 'Spool no longer in inventory.';
+    if (spool) {
+        renderSpoolInfo(withPrinterSettings(spool));
+        refreshUsageHistory?.(spool);
+    } else panel.textContent = 'Spool no longer in inventory.';
 }
 
 function positiveQuantity(value, unit) {
@@ -860,7 +864,7 @@ function renderSpoolInfo(spool) {
     const details = [
         ['Remaining', weightSummary(spool)],
         ...(used > 0
-            ? [['Estimated use since last adjustment', estimatedUsage(used)]]
+            ? [['Usage since last adjustment', estimatedUsage(used)]]
             : []),
         ['Status', spoolStatus(spool) + (spoolInUse(spool) ? ' · In Use' : '')],
         ...profileDetails(spool),
@@ -1042,9 +1046,10 @@ function renderModal(spool) {
         <section class="chart-section">
             <h3>Usage History</h3>
             <div class="chart-container" id="usage-chart"></div>
+            <div id="usage-feedback" role="status" aria-atomic="true"></div>
             <div class="history-scroll">
                 <table class="usage-table" aria-label="Usage history">
-                    <thead><tr><th>Date and time</th><th>Event</th><th>Remaining</th><th>Weight</th><th>Print job</th></tr></thead>
+                    <thead><tr><th>Date and time</th><th>Event</th><th>Remaining</th><th>Print job</th></tr></thead>
                     <tbody id="usage-rows"></tbody>
                 </table>
             </div>
@@ -1165,37 +1170,204 @@ async function saveSpool(spool) {
     }
 }
 
-function renderUsageHistory(spool) {
+function printUsageEvent(row) {
+    const terminal = { FAILED: 'Failed', CANCELED: 'Canceled', CANCELLED: 'Canceled', FINISH: 'Finished' };
+    const state = row.open ? 'In progress' : terminal[row.terminal_state] ||
+        (row.usage_kind === 'partial' ? 'Interrupted' : 'Feed used');
+    const progress = row.terminal_state !== 'FINISH' && Number.isFinite(row.progress) ? ' · ' + row.progress + '%' : '';
+    const lines = [state + progress];
+    if (Number.isFinite(row.estimated_grams)) {
+        const kind = row.usage_kind === 'manual' ? 'Corrected'
+            : row.usage_kind === 'partial' ? 'Partial estimate' : 'Print estimate';
+        lines.push(kind + ' · ' + row.estimated_grams + ' g');
+    }
+    if (!row.open && !row.estimate_debited) lines.push('History only');
+    if (row.open && row.roll_confirmed && !row.can_confirm_roll) lines.push('Roll confirmed');
+    return lines.map(text => '<span>' + escapeHtml(text) + '</span>').join('');
+}
+
+function usageActionLabel(row) {
+    if (row.open) return row.can_confirm_roll ? 'Confirm same roll' : '';
+    if (!row.can_adjust) return '';
+    return Number.isFinite(row.estimated_grams) ? 'Edit usage' : 'Set usage';
+}
+
+function usagePreview(row, grams) {
+    const previous = row.estimate_debited ? row.estimated_grams : 0;
+    const difference = Math.round((grams - previous) * 1000) / 1000;
+    if (!difference) return 'Remaining weight will stay the same.';
+    return 'Remaining weight will ' + (difference > 0 ? 'decrease' : 'increase') + ' by ' + Math.abs(difference) + ' g.';
+}
+
+async function postPrintUsage(trayUuid, row, grams) {
+    const payload = { timestamp: row.timestamp };
+    if (!row.open) {
+        payload.grams = grams;
+        payload.expected_grams = row.estimated_grams ?? null;
+    }
+    const path = `/api/spools/${encodeURIComponent(trayUuid)}/print-usage/${row.job_id}`;
+    const res = await fetch(path + (row.open ? '/confirm-roll' : ''), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+        body: JSON.stringify(payload),
+    });
+    const result = await res.json();
+    if (!res.ok || !result.ok) throw new Error(result.error || `HTTP ${res.status}`);
+}
+
+function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
     const readings = spool.history || [];
     const rows = [
-        ...readings.map(r => ({ ...r, event: 'Reading' })),
-        ...(spool.print_usage || []).map(r => ({
-            timestamp: r.estimate_finished_at || r.timestamp, job_name: r.job_name,
-            event: Number.isFinite(r.estimated_grams)
-                ? `Print estimate · ${estimatedUsage(r.estimated_grams)} used${r.estimate_debited === 0 ? ' (history only)' : ''}`
-                : 'Feed used',
-        })),
+        ...readings,
+        // Keep repeated prints and corrections at their original feed timestamps.
+        ...(spool.print_usage || []).map(r => ({ ...r, print: true })),
     ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
     drawUsageChart(readings);
 
     const pageSize = 20;
     const lastPage = Math.max(0, Math.ceil(rows.length / pageSize) - 1);
-    let page = 0;
+    let page = Math.min(currentPage, lastPage);
+    if (focusJob !== null) page = Math.max(0, Math.floor(rows.findIndex(row => row.job_id === focusJob) / pageSize));
+    const body = document.getElementById('usage-rows');
+    const feedback = document.getElementById('usage-feedback');
+    const save = document.getElementById('modal-save-btn');
+    const remove = document.getElementById('modal-delete-btn');
     const previous = document.getElementById('history-previous');
     const next = document.getElementById('history-next');
+    const stillOpen = () => body.isConnected && document.getElementById('modal-overlay').classList.contains('open');
+    // A job can finish and receive its estimate while this dialog is open.
+    // Fetch full history only on a relevant change, never over an active edit.
+    const revision = s => JSON.stringify([s.estimated_used_grams, s.remaining_grams, s.baseline_at, s.is_active,
+        statusData.gcode_state, statusData.progress, trayNow, syncStatus.state]);
+    const openedAt = revision(spool);
+    let loading = false;
+    refreshUsageHistory = async function reload(current) {
+        if (loading || save.disabled || syncStatus.state === 'offline' || revision(current) === openedAt) return;
+        loading = true;
+        try {
+            const updated = await fetchJSON('/api/spools/' + encodeURIComponent(spool.tray_uuid));
+            if (stillOpen() && refreshUsageHistory === reload && !save.disabled) renderUsageHistory(updated, null, page);
+        } catch (err) {
+            console.error('Could not refresh print usage:', err);
+        } finally {
+            loading = false;
+        }
+    };
     previous.onclick = () => { if (page > 0) { page--; showPage(); } };
     next.onclick = () => { if (page < lastPage) { page++; showPage(); } };
     document.getElementById('history-paging').hidden = lastPage === 0;
     function showPage() {
         const visible = rows.slice(page * pageSize, (page + 1) * pageSize);
-        document.getElementById('usage-rows').innerHTML = visible.length ? visible.map(r =>
-            `<tr><td>${escapeHtml(timestampLabel(r.timestamp))}</td><td>${r.event}</td>
-                 <td>${quantity(r.remain_percent, '%', '—')}</td><td>${quantity(r.remaining_grams, 'g', '—')}</td>
-                 <td>${escapeHtml(r.job_name || '—')}</td></tr>`
-        ).join('') : '<tr><td colspan="5">No usage recorded yet.</td></tr>';
+        body.innerHTML = visible.length ? visible.map((r, index) => {
+            const action = usageActionLabel(r);
+            const job = r.job_id != null ? '#' + r.job_id : '';
+            const amount = [quantity(r.remaining_grams, ' g', ''), quantity(r.remain_percent, '%', '')].filter(Boolean);
+            return `<tr><td>${escapeHtml(timestampLabel(r.timestamp))}</td>
+                <td>${r.print ? printUsageEvent(r) : 'Reading'}
+                    ${action ? `<button type="button" data-index="${index}" aria-label="${action} for print ${escapeHtml(job)}">${action}</button>` : ''}
+                </td>
+                <td class="${amount.length ? 'usage-remaining' : 'usage-unknown'}">${amount.join('<br>') || '—'}</td>
+                <td>${job ? `<span>${escapeHtml(job)}</span>` : ''}${escapeHtml(r.job_name || '—')}</td></tr>`;
+        }).join('') : '<tr><td colspan="4">No usage recorded yet.</td></tr>';
+        for (const button of body.querySelectorAll('button')) {
+            const row = visible[button.dataset.index];
+            button.onclick = () => {
+                if (save.disabled) return;
+                feedback.textContent = '';
+                if (row.open) submit(row, button);
+                else edit(row, button);
+            };
+        }
         document.getElementById('history-page').textContent = `${page + 1} / ${lastPage + 1}`;
-        previous.disabled = page === 0;
-        next.disabled = page === lastPage;
+        lock(false);
+    }
+
+    function lock(locked) {
+        previous.disabled = locked || page === 0;
+        next.disabled = locked || page === lastPage;
+        save.disabled = remove.disabled = locked;
+        for (const button of body.querySelectorAll('button[data-index]')) button.disabled = locked;
+    }
+
+    function edit(row, button) {
+        lock(true);
+        const editor = document.createElement('tr');
+        editor.innerHTML = `<td colspan="4"><form class="usage-editor">
+            <label for="usage-grams">Total used from this roll for print #${escapeHtml(row.job_id)} (g)</label>
+            <div><input id="usage-grams" type="number" inputmode="decimal" required min="0" max="100000"
+                        step="0.001" aria-describedby="usage-hint usage-preview">
+                <button type="submit">Save usage</button><button type="button">Cancel</button></div>
+            <span id="usage-hint">This total replaces any previous usage for this print.</span>
+            <span id="usage-preview" role="status"></span>
+            <span class="usage-result" role="status"></span>
+        </form></td>`;
+        button.closest('tr').after(editor);
+        const form = editor.querySelector('form');
+        const input = form.querySelector('input');
+        const cancel = form.querySelector('button[type=button]');
+        input.value = row.estimated_grams ?? '';
+        input.oninput = () => {
+            const latest = spoolsData.find(s => s.tray_uuid === spool.tray_uuid) || spool;
+            const prior = row.estimate_debited ? row.estimated_grams : 0;
+            if (Number.isFinite(latest.remaining_grams)) {
+                input.max = Math.min(100000, (Math.round(prior * 1000) + latest.remaining_grams * 1000) / 1000);
+            }
+            form.querySelector('#usage-preview').textContent = input.validity.valid ? usagePreview(row, input.valueAsNumber) : '';
+            form.querySelector('.usage-result').textContent = '';
+        };
+        input.oninput();
+        cancel.onclick = () => {
+            editor.remove();
+            lock(false);
+            button.focus();
+        };
+        form.onkeydown = event => {
+            if (event.key === 'Escape') { event.stopPropagation(); cancel.click(); }
+        };
+        form.onsubmit = event => {
+            event.preventDefault();
+            if (!input.disabled && form.reportValidity()) submit(row, button, form);
+        };
+        input.focus();
+        input.select();
+    }
+
+    async function submit(row, button, form) {
+        const grams = form?.querySelector('input').valueAsNumber;
+        const prompt = row.open
+            ? 'Only confirm if the same roll stayed in this slot throughout the connection gap. This allows the print estimate to count toward remaining weight.'
+            : `Set total usage from this roll to ${grams} g? ${usagePreview(row, grams)}`;
+        if (!confirm(`Print #${row.job_id} · ${row.job_name || 'Untitled'} · ${timestampLabel(row.timestamp)}\n\n${prompt}`)) return;
+        const message = form ? form.querySelector('.usage-result') : feedback;
+        lock(true);
+        if (form) for (const field of form.elements) field.disabled = true;
+        message.textContent = 'Saving…';
+        let saved = false;
+        try {
+            await postPrintUsage(spool.tray_uuid, row, grams);
+            saved = true;
+            await loadAll();
+            if (!stillOpen()) return;
+            const updated = await fetchJSON('/api/spools/' + encodeURIComponent(spool.tray_uuid));
+            if (!stillOpen()) return;
+            // Rebuild only the history and read-only details. Keep any pending spool edits.
+            renderSpoolInfo(withPrinterSettings(updated));
+            renderUsageHistory(updated, row.job_id);
+            feedback.textContent = row.open ? 'Roll confirmed for print #' + row.job_id + '.'
+                : `Saved ${grams} g for print #${row.job_id}.`;
+        } catch (err) {
+            if (!stillOpen()) return;
+            if (saved) {
+                form?.closest('tr').remove();
+                lock(false);
+                button.disabled = true;
+                feedback.textContent = 'Saved. Reopen the spool to reload its history.';
+            } else {
+                message.textContent = err.message;
+                if (form) for (const field of form.elements) field.disabled = false;
+                else lock(false);
+            }
+        }
     }
     showPage();
 }

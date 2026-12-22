@@ -1,4 +1,4 @@
-"""Match completed Bambu Cloud print estimates to observed filament feeds."""
+"""Match Bambu Cloud print plans to observed filament feeds."""
 
 import http.client
 import json
@@ -7,11 +7,13 @@ import math
 import sqlite3
 import threading
 from contextlib import closing
+from itertools import chain
 from urllib.parse import urlencode
 
 
 logger = logging.getLogger(__name__)
 _CLOUD_SLOT_STRINGS = {str(i): i for i in (*range(-1, 16), 254, 255)}
+_MAX_PLAN_GRAMS = 2147483647  # Match the inventory ledger's gram limit.
 
 
 def _is_weight(value):
@@ -72,11 +74,42 @@ def _ams_estimate(task, mappings, details):
         return {"ams_grams": {candidates.pop(): total}, "single_slot_fallback": True}
 
 
-def print_estimates(hits, serial):
+def _valid_interrupted_plan(task, mapped, details):
+    # A single job-wide progress reading cannot tell how much of each color
+    # has already been printed. Count even mappings with zero planned grams.
+    slots = (mapped - {-1}) | {_slot_number(row.get("ams")) for row in details}
+    if len(slots) != 1 or slots & {None, -1}:
+        return False
+    task_id = task.get("id")
+    identity = str(task_id).strip() if type(task_id) in (str, int) else ""
+    if not identity.strip("0") or identity.startswith("-") or not task.get("deviceId"):
+        return False
+    if any(not isinstance(task.get(key), str) or not task[key].strip() for key in ("startTime", "endTime")):
+        return False
+    if task.get("repetitions") is not None and type(task["repetitions"]) is not int:
+        return False
+
+    # Use a whole-job fallback only when no per-filament weights were supplied.
+    # When both sources exist, allow only independent 0.01 g rounding differences.
+    total = task.get("weight")
+    weights = [row["weight"] for row in details if row.get("weight") is not None]
+    values = weights if total is None else [total, *weights]
+    if any(type(value) not in (int, float) or not 0 <= value <= _MAX_PLAN_GRAMS for value in values):
+        return False
+    if not weights:
+        return total is not None and total > 0
+    if len(weights) != len(details) or total == 0:
+        return False
+    planned = sum(weights)
+    rounding = 0.005 * (len(weights) + 1) + 1e-9
+    return 0 < planned <= _MAX_PLAN_GRAMS and (total is None or abs(planned - total) <= rounding)
+
+
+def _task_estimates(hits, serial, cancelled):
     for task in hits:
         if not isinstance(task, dict) or task.get("deviceId") != serial:
             continue
-        if str(task.get("status")) != "2":
+        if str(task.get("status")) != ("3" if cancelled else "2"):
             continue
         if task.get("skipObjects") or task.get("repetitions") not in (None, 1):
             continue
@@ -93,6 +126,8 @@ def print_estimates(hits, serial):
         # the external feed. The inventory reconciler separately requires a
         # single observed external spool mounted throughout that job.
         mapped = {_slot_number(value) for value in mappings}
+        if cancelled and not _valid_interrupted_plan(task, mapped, details):
+            continue
         explicit_external = (255 in mapped and mapped <= {-1, 255} and details
                              and all(_slot_number(row.get("ams")) == 255 for row in details))
         if use_ams is False or (use_ams is True and explicit_external):
@@ -108,8 +143,20 @@ def print_estimates(hits, serial):
         else:
             continue
         if estimate:
+            if cancelled:
+                estimate["cancelled"] = True
             yield {"task_id": task.get("id"), "started_at": task.get("startTime"),
                    "finished_at": task.get("endTime"), "title": task.get("title"), **estimate}
+
+
+def print_estimates(hits, serial):
+    """Completed, unmodified tasks only."""
+    return _task_estimates(hits, serial, cancelled=False)
+
+
+def interrupted_estimates(hits, serial):
+    """Full planned grams only. The ledger must verify cancellation and apply observed progress."""
+    return _task_estimates(hits, serial, cancelled=True)
 
 
 def external_estimates(hits, serial):
@@ -151,9 +198,11 @@ def start_sync(tracker, mqtt_server, serial, token):
                 if tracker.has_pending_prints():
                     delay = 300
                     hits = read_tasks(host, serial, token)
-                    applied = tracker.apply_print_estimates(
-                        sorted(print_estimates(hits, serial), key=lambda task: str(task["finished_at"])))
-                    logger.info("Print usage estimates applied: %d", applied)
+                    plans = sorted(chain(print_estimates(hits, serial), interrupted_estimates(hits, serial)),
+                                   key=lambda task: str(task["finished_at"]))
+                    applied = tracker.apply_print_estimates(plans)
+                    logger.info("Print usage estimates applied: %d (eligible cloud plans: %d, interrupted: %d)",
+                                applied, len(plans), sum(bool(p.get("cancelled")) for p in plans))
             except (OSError, http.client.HTTPException, ValueError, sqlite3.Error) as exc:
                 logger.warning("Print history sync will retry (%s)", exc)
                 delay = 300
