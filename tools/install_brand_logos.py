@@ -12,13 +12,13 @@ REVISION = '999409cc6bb29c0957500ac6e11e245072cbbe90'
 URL = 'https://codeload.github.com/MarksMakerSpace/filament-profiles/zip/' + REVISION
 # Hash the sorted filenames and individual file digests. GitHub can repackage
 # the zip without changing any of the actual artwork.
-EXPECTED = 'a1d1b549fc1b963ff638fc752235a6748c182ea80f71260bdf849c0c691adc18'
+EXPECTED = '389f62c59d2a6e5fe36fc3d87fc742703b385f34d7c7a82d5c832a2b87eacb20'
 STATIC = Path(__file__).resolve().parents[1] / 'static'
 
 
 def selected_files():
     catalog = (STATIC / 'brand-catalog.js').read_text(encoding='utf-8')
-    return sorted(re.findall(r"""file: ['"]marks/(label/[a-z0-9-]+\.png)['"]""", catalog))
+    return sorted(re.findall(r"""file: ['"]marks/(web/[a-z0-9-]+\.png)['"]""", catalog))
 
 
 def verify(images):

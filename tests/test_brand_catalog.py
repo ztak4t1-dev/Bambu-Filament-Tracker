@@ -17,17 +17,21 @@ class BrandCatalogTests(unittest.TestCase):
         self.assertNotIn('Other', FILAMENT_BRANDS)
         self.assertIn('SK本舗', FILAMENT_BRANDS)
         self.assertIn('NOVTAU', FILAMENT_BRANDS)
-        self.assertEqual('marks/label/tinmorry.png', dict(entries)['TINMORRY'])
-        self.assertEqual('marks/label/buddy3d.png', dict(entries)['Buddy3D'])
+        self.assertEqual('marks/web/tinmorry-web.png', dict(entries)['TINMORRY'])
+        self.assertEqual('marks/web/buddy3d-web.png', dict(entries)['Buddy3D'])
         installed = set(selected_files())
         for name, image in entries:
             self.assertIn(name, FILAMENT_BRANDS)
-            self.assertTrue(image.startswith('marks/label/'))
-            self.assertIn(image[6:], installed)
+            if image.startswith('marks/'):
+                self.assertTrue(image.startswith('marks/web/'))
+                self.assertIn(image[6:], installed)
+            else:
+                self.assertIn(name, ('FusRock', 'iProspect', 'LDO'))
+                self.assertTrue((STATIC / 'brands' / image).is_file())
 
     def test_installed_artwork_matches_pinned_selection(self):
         folder = STATIC / 'brands' / 'marks'
-        if not folder.exists():
+        if not (folder / 'web').exists():
             self.skipTest('Optional artwork has not been installed in this checkout')
         verify({name: (folder / name).read_bytes() for name in selected_files()})
 

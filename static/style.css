@@ -319,6 +319,12 @@ body {
     border-color: #fff;
 }
 
+.brand-logo.brand-dark {
+    background: #20252a;
+    color: #fff;
+    border-color: #20252a;
+}
+
 .brand-logo img {
     display: block;
     max-width: min(96px, 100%);

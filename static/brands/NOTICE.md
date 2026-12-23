@@ -6,13 +6,13 @@ The [equipment artwork credits](../feed-icons/NOTICE.md) cover the AMS and exter
 
 ## 3D Filament Profiles
 
-The [3D Filament Profiles project](https://github.com/MarksMakerSpace/filament-profiles/tree/999409cc6bb29c0957500ac6e11e245072cbbe90/logos) by Mark’s Maker Space and its contributors supplies the additional artwork. Each file in `marks/label/` is an unchanged PNG from `logos/label/` in that revision. The [catalog](../brand-catalog.js) maps display names to those filenames. The dashboard uses label artwork only. Where no label is available, it shows the manufacturer name.
+The [3D Filament Profiles project](https://github.com/MarksMakerSpace/filament-profiles/tree/999409cc6bb29c0957500ac6e11e245072cbbe90/logos) by Mark’s Maker Space and its contributors supplies the additional artwork. Each file in `marks/web/` is an unchanged PNG from `logos/web/` in that revision. The [catalog](../brand-catalog.js) maps display names to those filenames. The dashboard displays the original web logos. Pale wordmarks have a dark background for contrast. FusRock, iProspect and LDO use existing artwork listed below. Other manufacturers without a logo appear by name.
 
 The [manufacturer list](https://3dfilamentprofiles.com/brands) and [material and variant names](https://3dfilamentprofiles.com/materials) were consulted on 2026-12-23. Variations in spacing and brand spelling are consolidated while retaining existing inventory names. The brand artwork and trademarks belong to their respective owners. No endorsement is implied.
 
-## Previously bundled artwork
+## Other bundled artwork
 
-These older files remain available for compatibility.
+Some older files remain available for compatibility.
 
 - **Bambu Lab**. `bambu-lab.svg` is the original Bambu Lab symbol from Bambu Studio v02.07.01.62, redistributed unchanged under the project's GNU Affero General Public License version 3. [Original SVG](https://github.com/bambulab/BambuStudio/blob/v02.07.01.62/resources/images/splash_logo.svg) · [License](BambuStudio-LICENSE.txt)
 - **Polymaker**. `polymaker.png` is the original English teal wordmark from Polymaker's official filament profile application, redistributed unchanged. Copyright © 2026 Polymaker. [Original PNG](https://github.com/Polymaker3D/Polymaker-Preset/blob/ea6a9246eec39ad2d3cf4003a6df1ab40f22c4d6/assets/logo/Polymaker%20Teal.png) · [MIT License](Polymaker-LICENSE.txt)

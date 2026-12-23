@@ -49,6 +49,17 @@ class ResyncApiTests(unittest.TestCase):
     def resync(self):
         return self.api.post('/api/resync', json={}, headers=self.headers)
 
+    def test_ams_percent_and_estimate_do_not_cross_connections(self):
+        self.connect()
+        unit = {'id': '0', 'humidity': '3', 'temp': '38.2'}
+        self.report(ams={'ams': [{**unit, 'humidity_raw': '21'}]})
+        self.assertEqual(21, self.status()['ams_info']['0']['humidity'])
+        self.report(ams={'ams': [unit]})
+        self.assertEqual(21, self.status()['ams_info']['0']['humidity_estimate'])
+        self.tracker._reset_connection()
+        self.report(ams={'ams': [unit]})
+        self.assertNotIn('humidity_estimate', self.status()['ams_info']['0'])
+
     def test_resync_requires_post_api_key_and_json(self):
         self.assertEqual(405, self.api.get('/api/resync').status_code)
         self.assertEqual(403, self.api.post('/api/resync', json={}).status_code)

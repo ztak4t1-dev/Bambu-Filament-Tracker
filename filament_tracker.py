@@ -77,6 +77,8 @@ class FilamentTracker:
         self._active_alerts: List[Dict] = []
         self._dismissed_alerts = set()
         self._ams_info: Dict[int, Dict] = {}  # per-unit: temp, humidity, tray_count
+        # Last paired percentage and temperature by AMS unit, model and level.
+        self._humidity_samples = {}
         self._tray_now: int = -1  # global tray index currently in use (-1 = none)
         self._external_reported = False
         self._live_external = {}
@@ -471,6 +473,7 @@ class FilamentTracker:
             self._tray_now = -1
             self._external_reported = False
             self._live_external = {}
+            self._humidity_samples.clear()
             for unit in self._ams_info.values():
                 unit.update(temp=None, humidity=None, humidity_index=None)
 
@@ -493,6 +496,19 @@ class FilamentTracker:
         except ValueError:
             return None
         return measurement if minimum <= measurement <= maximum else None
+
+    def _ams_environment(self, uid, info):
+        """Keep an estimated percentage separate from the printer's measured value."""
+        result = info.copy()
+        if result.get("humidity") is not None or result.get("temp") is None:
+            return result
+        key = (uid, result.get("model_id"), result.get("humidity_index"))
+        sample = self._humidity_samples.get(key)
+        if sample:
+            timestamp, temperature, percent = sample
+            if time.monotonic() - timestamp <= 1800 and abs(result["temp"] - temperature) <= 1:
+                result["humidity_estimate"] = percent
+        return result
 
     def update_ams_data(self, ams_payload: dict):
         """Parse AMS data from MQTT and upsert into the database."""
@@ -528,10 +544,19 @@ class FilamentTracker:
                         info["temp"] = temp if math.isfinite(temp) else None
                     except (TypeError, ValueError):
                         info["temp"] = None
-                if "humidity_raw" in unit:
-                    info["humidity"] = self._humidity_value(unit["humidity_raw"], 0, 100)
+                # Unrelated MQTT deltas preserve the last report. A fresh level
+                # alone must never leave the previous percentage marked as measured.
+                if "humidity_raw" in unit or "humidity" in unit:
+                    info["humidity"] = self._humidity_value(unit.get("humidity_raw"), 0, 100)
                 if "humidity" in unit:
-                    info["humidity_index"] = self._humidity_value(unit["humidity"], 1, 5)
+                    level = info["humidity_index"] = self._humidity_value(unit["humidity"], 1, 5)
+                    # Learn only from paired observations, never from an estimate
+                    # or a missing sensor temperature (e.g. -48.9 °C).
+                    temp = info["temp"]
+                    if (level and info["humidity"] is not None and "temp" in unit
+                            and temp is not None and 0 <= temp <= 100):
+                        key = (uid, info["model_id"], level)
+                        self._humidity_samples[key] = (time.monotonic(), temp, info["humidity"])
                 if "tray" in unit:
                     slot_count = max((int(tray.get('id', 0)) + 1 for tray in unit['tray']), default=0)
                     info["tray_count"] = max(info["tray_count"], slot_count)
@@ -1165,7 +1190,7 @@ class FilamentTracker:
                     "nozzle_temp": s.nozzle_temp,
                     "bed_temp": s.bed_temp,
                 })
-            status["ams_info"] = {str(k): v for k, v in tracker._ams_info.items()}
+            status["ams_info"] = {str(k): tracker._ams_environment(k, v) for k, v in tracker._ams_info.items()}
             status["tray_now"] = tracker._tray_now
             if status["sync"]["supported"]:
                 # 'connected' retains its original broker-level meaning for older

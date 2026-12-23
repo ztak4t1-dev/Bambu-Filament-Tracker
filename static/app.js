@@ -140,7 +140,7 @@ function brandBadge(vendor) {
     const logo = BRAND_LOGOS.get(labelKey(name));
     if (!logo) return `<span class="brand-badge brand-text" title="${text}">${text}</span>`;
     const image = `<img src="/static/brands/${escapeHtml(logo.file)}" alt="${logo.symbol ? '' : text}">`;
-    return `<span class="brand-badge brand-logo" title="${text}">${image}${logo.symbol ? text : ''}</span>`;
+    return `<span class="brand-badge brand-logo${logo.dark ? ' brand-dark' : ''}" title="${text}">${image}${logo.symbol ? text : ''}</span>`;
 }
 
 document.addEventListener('error', event => {
@@ -419,19 +419,22 @@ function renderPrinterStatus(live) {
         envContainer.innerHTML = '';
         return;
     }
+    const validHumidity = value => Number.isFinite(value) && value >= 0 && value <= 100;
     envContainer.innerHTML = keys.map(id => {
         const a = info[id];
         const ht = a.model_id === 4 || (a.model_id == null && a.tray_count === 1);
         const unitLabel = ht ? 'HT' : Number(id) + 1;
         const label = `<span class="ams-env-label">AMS ${escapeHtml(String(unitLabel))}</span>`;
-        if (a.model_id === 1) {
-            // The printer reports 5 for the driest level (Studio's A), 1 for the wettest (E).
-            const grade = [null, 'E', 'D', 'C', 'B', 'A'][a.humidity_index] || '—';
-            return `<div class="ams-env-item">${label}<span class="ams-env-hum" title="Humidity level: A (driest) to E (most humid)">Humidity ${grade}</span></div>`;
-        }
+        // Only the server can match a level to earlier readings from this AMS.
+        const measured = validHumidity(a.humidity);
+        const estimated = !measured && validHumidity(a.humidity_estimate);
+        const hum = measured ? a.humidity + '%' : estimated ? '≈' + a.humidity_estimate + '%' : '—';
+        const hint = estimated
+            ? ' title="Estimated from the last reading on this AMS at the same humidity level and a similar temperature."'
+            : '';
         const temp = Number.isFinite(a.temp) ? a.temp.toFixed(1) + '\u00B0C' : '--';
-        const hum = Number.isFinite(a.humidity) ? a.humidity + '%' : (a.humidity_index ? a.humidity_index + '/5' : '--');
-        return `<div class="ams-env-item">${label}<span class="ams-env-temp">${escapeHtml(temp)}</span><span class="ams-env-hum">${escapeHtml(hum)}</span></div>`;
+        const temperature = a.model_id === 1 ? '' : `<span class="ams-env-temp">${temp}</span>`;
+        return `<div class="ams-env-item">${label}${temperature}<span class="ams-env-hum"${hint}>Humidity ${hum}</span></div>`;
     }).join('');
 }
 

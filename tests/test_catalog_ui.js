@@ -7,9 +7,10 @@ const vm = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../static/app.js'), 'utf8');
 const brands = [
-    { name: 'Bambu Lab', file: 'marks/label/bambu-lab.png', aliases: ['Bambu Labs'] },
-    { name: 'TINMORRY', file: 'marks/label/tinmorry.png' },
-    { name: 'Carbon', file: 'marks/label/carbon.png' },
+    { name: 'Bambu Lab', file: 'marks/web/bambu-lab-web.png', aliases: ['Bambu Labs'] },
+    { name: 'TINMORRY', file: 'marks/web/tinmorry-web.png' },
+    { name: 'Carbon', file: 'marks/web/carbon-web.png' },
+    { name: 'Overture', file: 'marks/web/overture-web.png', dark: true },
     { name: 'Prusa', file: 'prusa.png' },
     { name: 'Prusa Research', file: 'research.png' },
 ];
@@ -163,11 +164,11 @@ test('brand preview handles aliases, selection, unknown text, and image failure'
     const select = get('edit-manufacturer');
     const preview = get('brand-preview');
     ui.updateBrandPreview();
-    assert.match(preview.innerHTML, /bambu-lab\.png/);
+    assert.match(preview.innerHTML, /bambu-lab-web\.png/);
     get('brand-filter').value = 'bambu labs';
     get('brand-filter').input();
     assert.equal(get('brand-match-count').textContent, '1 found');
-    assert.match(ui.brandBadge('Bambu-Labs'), /bambu-lab\.png/);
+    assert.match(ui.brandBadge('Bambu-Labs'), /bambu-lab-web\.png/);
     select.value = 'Other';
     select.change();
     get('edit-other-brand').value = '<not an image>';
@@ -175,7 +176,9 @@ test('brand preview handles aliases, selection, unknown text, and image failure'
     assert.match(preview.innerHTML, /&lt;not an image&gt;/);
     select.value = 'TINMORRY';
     select.change();
-    assert.match(preview.innerHTML, /marks\/label\/tinmorry\.png/);
+    assert.match(preview.innerHTML, /marks\/web\/tinmorry-web\.png/);
+    assert.doesNotMatch(preview.innerHTML, /brand-dark/);
+    assert.match(ui.brandBadge('Overture'), /brand-dark/);
     const broken = { title: 'TINMORRY' };
     ui.document.error({ target: { closest: () => broken } });
     assert.equal(broken.textContent, 'TINMORRY');
@@ -190,14 +193,16 @@ test('brand inference prefers an explicit vendor and the longest match and ignor
     assert.equal(ui.spoolBrand({ manual_manufacturer: 'My vendor', filament_profile_vendor: 'Vendor' }), 'My vendor');
 });
 
-test('the bundled catalogs use label artwork and preserve both filament fields', () => {
+test('the bundled catalogs use web logos and preserve both filament fields', () => {
     const context = vm.createContext({});
     const catalogs = ['brand-catalog.js', 'material-catalog.js']
         .map(path => readFileSync(join(__dirname, '../static', path), 'utf8')).join('\n');
     const data = vm.runInContext(catalogs +
         '\n({ brands: BRAND_ARTWORK, bases: FILAMENT_BASES, types: FILAMENT_MATERIALS, variants: FILAMENT_VARIANTS })', context);
-    assert.ok(data.brands.every(b => /^marks\/label\/[a-z0-9-]+\.png$/.test(b.file)));
-    assert.equal(data.brands.find(b => b.name === 'Bambu Lab').file, 'marks/label/bambu-lab.png');
+    assert.ok(data.brands.every(b => /^(marks\/web\/)?[a-z0-9-]+\.png$/.test(b.file)));
+    assert.ok(data.brands.find(b => b.name === 'Overture').dark);
+    assert.ok(!data.brands.find(b => b.name === 'TINMORRY').dark);
+    assert.equal(data.brands.find(b => b.name === 'Bambu Lab').file, 'marks/web/bambu-lab-web.png');
     for (const list of [data.types, data.variants]) {
         assert.equal(new Set(list.map(s => s.toLowerCase())).size, list.length);
         assert.ok(!list.includes('Other'));
