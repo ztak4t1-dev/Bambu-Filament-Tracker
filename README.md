@@ -312,5 +312,7 @@ FilamentTracker/
 
 The upstream project specifies the MIT License for its software. See the [upstream license declaration](https://github.com/EBTEAM3/Bambu-Filament-Tracker#license) and the [MIT license text](LICENSE).
 
-The [equipment artwork credits](static/feed-icons/NOTICE.md) identify the Bambu Studio illustrations, their AGPLv3 license and the changes made in this fork. The [manufacturer artwork credits](static/brands/NOTICE.md) list the sources of the brand logos and their individual notices where available. The manufacturers retain their respective trademarks.
+The current logo catalog includes 344 unmodified web PNGs from [3D Filament Profiles](https://github.com/MarksMakerSpace/filament-profiles/tree/999409cc6bb29c0957500ac6e11e245072cbbe90/logos/web) and three separately sourced logos for FusRock, iProspect and LDO. Tracker adjusts logo size and contrast in the browser. The [manufacturer artwork credits](static/brands/NOTICE.md) distinguish the current files from older artwork included for compatibility. The manufacturers retain their respective trademarks.
+
+The [equipment artwork credits](static/feed-icons/NOTICE.md) identify the Bambu Studio illustrations, their AGPLv3 license and the changes made in this fork.
 

@@ -593,11 +593,24 @@ body {
 
 .asset-credits {
     margin-top: 1.5rem;
+    color: var(--text-secondary);
     font-size: 0.78rem;
 }
 
+.asset-credits summary {
+    width: fit-content;
+    cursor: pointer;
+}
+
+.asset-credits p {
+    max-width: 75ch;
+    margin-top: 0.5rem;
+    color: var(--text-primary);
+    font-size: 0.875rem;
+}
+
 .asset-credits a {
-    color: var(--text-secondary);
+    color: var(--accent);
     text-underline-offset: 3px;
 }
 

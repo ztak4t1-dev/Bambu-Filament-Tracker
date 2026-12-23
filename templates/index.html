@@ -6,7 +6,7 @@
     {% if api_key %}<meta name="api-key" content="{{ api_key }}">{% endif %}
     <title>Filament Tracker</title>
     <link rel="icon" type="image/svg+xml" sizes="any" href="{{ url_for('static', filename='spool-ring.svg') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='logos3') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='credits1') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='loaded.css', v='logos3') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='inventory.css') }}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -102,8 +102,22 @@
             <p class="loading">Loading...</p>
         </div>
     </section>
-    <footer class="asset-credits">
-        <a href="{{ url_for('static', filename='brands/NOTICE.md') }}">Asset credits</a>
+    <footer class="asset-credits" id="asset-credits">
+        <details>
+            <summary>Asset credits</summary>
+            <p>Mark’s Maker Space and the contributors to
+                <a href="https://github.com/MarksMakerSpace/filament-profiles/tree/999409cc6bb29c0957500ac6e11e245072cbbe90/logos/web">3D Filament Profiles</a>
+                supplied 344 web logos, including
+                <a href="https://github.com/MarksMakerSpace/filament-profiles/blob/999409cc6bb29c0957500ac6e11e245072cbbe90/logos/web/bambu-lab-web.png">Bambu Lab</a>.
+                Tracker adjusts size, spacing and background contrast in the browser. The original PNG files are unchanged.</p>
+            <p>Three logos come from separate sources &mdash;
+                <a href="https://www.fusrock.com/assets/img/fusrock-logo.png?v=20260528">FusRock</a>,
+                <a href="https://tsdr.uspto.gov/img/97675279/large">iProspect</a> and
+                <a href="https://store.ldomotion.com/cdn/shop/files/3.png?v=1768382569&amp;width=300">LDO</a>.
+                All logos and trademarks belong to their respective owners.</p>
+            <p><a href="{{ url_for('static', filename='brands/NOTICE.md', v='web3') }}">Full logo credits and older artwork</a>
+                · <a href="{{ url_for('static', filename='feed-icons/NOTICE.md') }}">Bambu Studio equipment illustrations</a></p>
+        </details>
     </footer>
 </main>
 
