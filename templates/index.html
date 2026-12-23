@@ -6,8 +6,8 @@
     {% if api_key %}<meta name="api-key" content="{{ api_key }}">{% endif %}
     <title>Filament Tracker</title>
     <link rel="icon" type="image/svg+xml" sizes="any" href="{{ url_for('static', filename='spool-ring.svg') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='logos2') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='loaded.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='logos3') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='loaded.css', v='logos3') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='inventory.css') }}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -117,6 +117,6 @@
 
 <script src="{{ url_for('static', filename='brand-catalog.js', v='logos2') }}"></script>
 <script src="{{ url_for('static', filename='material-catalog.js', v='labels1') }}"></script>
-<script src="{{ url_for('static', filename='app.js', v='logos2') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v='logos3') }}"></script>
 </body>
 </html>

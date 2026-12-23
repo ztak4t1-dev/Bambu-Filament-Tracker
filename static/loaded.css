@@ -31,7 +31,7 @@
         "ring     name"
         "ring     meta"
         "status   status";
-    grid-template-rows: 34px 24px 23px 19px minmax(17px, auto);
+    grid-template-rows: 34px 26px 23px 19px minmax(17px, auto);
     align-content: start;
     justify-content: stretch;
     align-items: center;
@@ -90,14 +90,11 @@
 
 .loaded-slot > .brand-badge {
     grid-area: brand;
-    max-width: 100%;
-    padding: 1px 5px;
-    line-height: 1.3;
 }
 
-.loaded-slot .brand-logo img {
-    max-width: min(82px, 100%);
-    height: 17px;
+.loaded-slot > .brand-text {
+    padding: 1px 5px;
+    line-height: 1.3;
 }
 
 .loaded-slot > .spool-icon {
@@ -198,7 +195,7 @@
     .spool-card.loaded-slot {
         grid-template-columns: minmax(0, 1fr);
         grid-template-areas: "location" "brand" "ring" "name" "meta" "status";
-        grid-template-rows: 34px 22px 46px 2.4rem 17px minmax(17px, auto);
+        grid-template-rows: 34px 26px 46px 2.4rem 17px minmax(17px, auto);
         gap: 3px;
         padding: 8px;
     }

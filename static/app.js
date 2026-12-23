@@ -140,7 +140,8 @@ function brandBadge(vendor) {
     const logo = BRAND_LOGOS.get(labelKey(name));
     if (!logo) return `<span class="brand-badge brand-text" title="${text}">${text}</span>`;
     const image = `<img src="/static/brands/${escapeHtml(logo.file)}" alt="${logo.symbol ? '' : text}">`;
-    return `<span class="brand-badge brand-logo${logo.dark ? ' brand-dark' : ''}" title="${text}">${image}${logo.symbol ? text : ''}</span>`;
+    const classes = 'brand-badge brand-logo' + (logo.dark ? ' brand-dark' : '') + (logo.symbol ? ' brand-symbol' : '');
+    return `<span class="${classes}" title="${text}">${image}${logo.symbol ? text : ''}</span>`;
 }
 
 document.addEventListener('error', event => {

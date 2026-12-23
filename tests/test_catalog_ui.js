@@ -11,6 +11,7 @@ const brands = [
     { name: 'TINMORRY', file: 'marks/web/tinmorry-web.png' },
     { name: 'Carbon', file: 'marks/web/carbon-web.png' },
     { name: 'Overture', file: 'marks/web/overture-web.png', dark: true },
+    { name: 'Kexcelled', file: 'marks/web/kexcelled-web.png', symbol: true },
     { name: 'Prusa', file: 'prusa.png' },
     { name: 'Prusa Research', file: 'research.png' },
 ];
@@ -182,6 +183,16 @@ test('brand preview handles aliases, selection, unknown text, and image failure'
     const broken = { title: 'TINMORRY' };
     ui.document.error({ target: { closest: () => broken } });
     assert.equal(broken.textContent, 'TINMORRY');
+});
+
+test('wordmarks keep the full logo area while symbols reserve space for a readable name', () => {
+    const { ui } = dashboard();
+    const wordmark = ui.brandBadge('Bambu Labs');
+    assert.match(wordmark, /bambu-lab-web\.png" alt="Bambu Labs"/);
+    assert.doesNotMatch(wordmark, /brand-symbol/);
+    const symbol = ui.brandBadge('Kexcelled');
+    assert.match(symbol, /brand-symbol/);
+    assert.match(symbol, /kexcelled-web\.png" alt="">Kexcelled<\/span>/);
 });
 
 test('brand inference prefers an explicit vendor and the longest match and ignores generic presets', () => {

@@ -325,11 +325,39 @@ body {
     border-color: #20252a;
 }
 
+/* Share the same 76 × 22 artwork area across cards, inventory and previews. */
+.brand-logo {
+    width: 88px;
+    height: 26px;
+    padding: 1px 5px;
+}
+
 .brand-logo img {
     display: block;
-    max-width: min(96px, 100%);
-    height: 18px;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
     object-fit: contain;
+}
+
+.brand-logo.brand-symbol {
+    padding-inline: 3px;
+    gap: 4px;
+    font-size: 0.66rem;
+    line-height: 1.05;
+    text-align: left;
+    overflow-wrap: normal;
+}
+
+.brand-symbol img {
+    flex: none;
+    width: 18px;
+    height: 18px;
+}
+
+/* The 400px canvas has 30px of transparent padding above and below the mark. */
+.brand-symbol img[src$="/kexcelled-web.png"] {
+    transform: scale(calc(400 / 340));
 }
 
 .change-spool-btn {
@@ -995,11 +1023,6 @@ body {
 
 #brand-preview {
     max-width: 60%;
-}
-
-#brand-preview img {
-    height: 22px;
-    max-width: min(116px, 100%);
 }
 
 .brand-controls,
