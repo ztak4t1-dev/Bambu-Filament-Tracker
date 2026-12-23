@@ -134,6 +134,12 @@ class PrintAdjustmentsTests(unittest.TestCase):
         self.at(8)
         self.mount()
         self.running('42')
+        active, = self.api.get('/api/spools/active').get_json()
+        self.assertNotEqual(self.uid, active['tray_uuid'])
+        self.assertFalse(self.detail()['is_active'])
+        replacement_job, = self.api.get('/api/spools/' + active['tray_uuid']).get_json()['print_usage']
+        self.assertEqual(self.usage()['job_id'], replacement_job['job_id'])
+        self.assertFalse(replacement_job['can_confirm_roll'])
         self.assertFalse(self.usage()['can_confirm_roll'])
         self.assertEqual(409, self.confirm(self.usage()).status_code)
 
@@ -163,6 +169,16 @@ class PrintAdjustmentsTests(unittest.TestCase):
         self.mount('PLA')
         self.at(6)
         self.mount()
+        active, = self.api.get('/api/spools/active').get_json()
+        self.assertNotEqual(self.uid, active['tray_uuid'])
+        # Only an explicit choice reopens the old inventory record. Its prior
+        # job still predates the new mount, so the old edit must be rejected.
+        self.at(7)
+        response = self.api.post('/api/ams-spool/replace', headers=self.headers, json={
+            'ams_unit': 0, 'tray_slot': 1, 'expected_tray_uuid': active['tray_uuid'], 'tray_uuid': self.uid})
+        self.assertEqual(200, response.status_code, response.get_json())
+        self.assertTrue(self.detail()['is_active'])
+        self.assertEqual(entry['job_id'], self.usage()['job_id'])
         self.assertFalse(self.usage()['can_adjust'])
         self.assertEqual(409, self.adjust(entry, 17).status_code)
         self.assertEqual(1000, self.detail()['remaining_grams'])

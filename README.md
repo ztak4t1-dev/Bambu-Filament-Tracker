@@ -16,7 +16,7 @@ Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder 
 ## What's new in this fork
 
 - **Printer sync.** The header shows the printer connection status. Select **Resync** to request a new report. Tracker also checks for stalled updates in the background, even when the dashboard is closed.
-- **External rolls in the inventory.** The X1 Carbon's external holder has its own card alongside the AMS slots. **Change external spool** records a fresh roll or remounts a previously stored one, preserving each roll's usage and mount history even when two rolls share a color and material.
+- **Roll changes.** After a reported removal, the next roll in an AMS slot or on the external holder gets a new inventory record. **Change roll** lets you choose a previously stored roll and keep its remaining weight, settings and history.
 - **Spool colors and brands.** Open an AMS or external roll, pick a color or enter a hex code such as `#FF8800`, then select **Save Changes**. The override stays with that roll in Tracker. **Use printer color** restores automatic updates. Under **Spool brand**, filter the manufacturer list or select **Other** and optionally enter a name. A preview shows the web logo in the original brand colors where available, with the brand name as a fallback. **Automatic** follows the printer preset.
 - **Filament type.** Filter materials and select an optional variant, such as PLA with Silk or PETG with GF. Choose **Other** to enter a custom type. The display name stays on that spool without changing the printer preset or roll matching. To follow the printer again, select **Automatic**, leave **Variant** blank and save. The [material and variant names](https://3dfilamentprofiles.com/materials) are independent suggestions. The list includes common preset shortcuts.
 - **Printer presets.** Both feeds show the material, filament preset and nozzle temperature limits. Spool details show the color reported by the printer and the selected flow dynamics calibration profile when available.
@@ -33,15 +33,24 @@ After three minutes without printer data, Tracker shows **Stale**, keeps the las
 
 An interrupted connection can leave gaps in print tracking. If the printer is still printing from the same untagged AMS roll after a reconnect, open the roll's **Usage History** and select **Confirm same roll** when available. Only confirm if the roll stayed in that slot throughout the gap. A new gap requires another confirmation.
 
+### Loading a new or stored roll
+
+When the printer reports an empty slot or holder, Tracker stores the previous roll. The next insertion gets a fresh record even when the color, material or RFID tag matches. Switching the selected feed, resyncing and reconnecting alone leave the current roll in place.
+
+- **New roll.** If the dashboard already shows a new record, no action is required. If the printer missed the removal, open the current card and choose **Change roll** → **New roll** → **Register new roll**. This can happen when changing between identical rolls, particularly on an external holder that keeps reporting its configured preset.
+- **Stored roll.** Before printing, open the loaded card, select **Change roll**, pick an entry under **Previously tracked rolls** and select **Use selected roll**. Check its weight, previous location and last seen time. You can move stored rolls between AMS slots and the external holder. **Change external spool** also opens this chooser.
+
+Selecting a stored roll corrects an untouched automatic registration without leaving a duplicate in the list. A roll with manual edits, multiple level readings or a print history stays in the inventory. Existing prints remain on their original records. These actions only change Tracker's inventory and never move filament in the printer.
+
 ### How remaining weight is tracked
 
 | Feed | How to set the starting weight | What happens after a print |
 | --- | --- | --- |
 | AMS with RFID | The tracker reads the printer's reported remaining percentage and capacity. | The dashboard follows the printer's readings. |
 | AMS without RFID | A newly registered roll starts full at **1,000 g**. Set **Full filament weight (g)** for a smaller roll, or **Weighed remaining filament (g)** for a partly used one. | Each observed slot receives its own estimated usage. A multicolor job can reduce two rolls by different amounts. |
-| External holder | A newly registered untagged roll also starts at **1,000 g (100%)**. Adjust **Full filament weight (g)** and **Remaining filament at last adjustment (%)** for the roll you mount. | A completed external-only print reduces the remaining weight when the same roll was mounted throughout the job. |
+| External holder | A new untagged roll also starts at **1,000 g (100%)**. Set a weighed remaining amount or adjust the capacity and percentage. | An external-only print reduces the remaining weight when the same roll was mounted throughout the job. |
 
-The 1,000 g starting value is an estimate of the filament alone. Existing inventory retains its saved levels, including unknown values. Reconnecting or remounting a recognized roll preserves its remaining weight. When replacing an untagged AMS roll with an identical one in the same slot, enter the new roll's starting weight in its details.
+The 1,000 g starting value is an estimate of the filament alone. Stored rolls retain their saved levels, including unknown values. Select a stored roll explicitly to continue tracking its balance.
 
 Remaining weight is displayed to the nearest gram. For example, starting at 100 g and using an estimated 0.98 g leaves **99 g** on screen. The tracker checks the cloud record against the feeds it observed and counts each matched estimate once. Reweighing a roll sets a new starting point for subsequent prints.
 

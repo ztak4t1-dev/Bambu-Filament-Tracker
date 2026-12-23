@@ -373,6 +373,20 @@ body {
     text-decoration: underline;
 }
 
+#modal-change-roll {
+    margin-bottom: 12px;
+    padding: 5px 12px;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-pill);
+    font-weight: 600;
+}
+
+#roll-preview {
+    margin: 10px 0;
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+}
+
 .spool-card-color {
     color: var(--text-secondary);
     font-size: 0.85rem;

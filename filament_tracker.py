@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
 from flask import Flask, render_template, jsonify, request
-from bambu_mqtt import tray_profile
+from bambu_mqtt import tray_identifiers, tray_profile
 from filament_brands import FILAMENT_BRANDS
 from filament_profiles import lookup_profile, studio_default_k
 import spool_print_usage
@@ -77,6 +77,7 @@ class FilamentTracker:
         self._active_alerts: List[Dict] = []
         self._dismissed_alerts = set()
         self._ams_info: Dict[int, Dict] = {}  # per-unit: temp, humidity, tray_count
+        self._tray_mask = None
         # Last paired percentage and temperature by AMS unit, model and level.
         self._humidity_samples = {}
         self._tray_now: int = -1  # global tray index currently in use (-1 = none)
@@ -167,6 +168,8 @@ class FilamentTracker:
             # Add columns if upgrading from older schema
             _MIGRATION_COLUMNS = {
                 "is_rfid": "INTEGER DEFAULT 1",
+                "reported_tray_uuid": "TEXT",
+                "registration": "TEXT",
                 "weight_offset": "INTEGER DEFAULT 0",
                 "source": "TEXT NOT NULL DEFAULT 'ams'",
                 "external_pending": "TEXT",
@@ -189,6 +192,10 @@ class FilamentTracker:
             for col, col_type in _MIGRATION_COLUMNS.items():
                 if col not in existing:
                     conn.execute(f"ALTER TABLE spools ADD COLUMN {col} {col_type}")
+            if 'reported_tray_uuid' not in existing:
+                # Older tagged AMS rows used the printer's UUID as the inventory key.
+                conn.execute("""UPDATE spools SET reported_tray_uuid=UPPER(tray_uuid)
+                                WHERE source='ams' AND is_rfid=1 AND tray_uuid NOT LIKE 'RFID_%'""")
             conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS mounted_external ON spools(source)
                             WHERE source = 'external' AND is_active = 1""")
             if 'manual_remain_percent' not in existing:
@@ -236,6 +243,29 @@ class FilamentTracker:
     @staticmethod
     def _mounted_external(conn):
         return conn.execute("SELECT * FROM spools WHERE source = 'external' AND is_active = 1").fetchone()
+
+    @staticmethod
+    def _mounted_ams(conn, ams_id, tray_id):
+        return conn.execute("""SELECT * FROM spools WHERE source='ams' AND is_active=1
+                               AND last_ams_unit=? AND last_tray_slot=?""", (ams_id, tray_id)).fetchone()
+
+    @staticmethod
+    def _different_tag(current, report):
+        return any(report.get(key) and current[key] and str(current[key]).strip('0')
+                   and current[key].upper() != report[key] for key in ('reported_tray_uuid', 'tag_uid'))
+
+    @staticmethod
+    def _correct_registration(conn, current):
+        """Hide only an untouched automatic registration corrected before first use.
+
+        Keep the row, level reading and mount ledger for auditing. A roll with
+        edits, a remount, multiple measurements or a print always stays visible.
+        """
+        if current is not None and current['registration'] == 'auto':
+            conn.execute("""UPDATE spools SET registration='superseded' WHERE tray_uuid=?
+                            AND NOT EXISTS (SELECT 1 FROM spool_print_feeds WHERE tray_uuid=spools.tray_uuid)
+                            AND (SELECT COUNT(*) FROM usage_history WHERE tray_uuid=spools.tray_uuid)<=1""",
+                         (current['tray_uuid'],))
 
     @staticmethod
     def _profile_delta(previous, fields):
@@ -311,14 +341,19 @@ class FilamentTracker:
             conn.execute("INSERT INTO spool_mount_events (tray_uuid, event_type, timestamp) VALUES (?, 'unmounted', ?)",
                          (row["tray_uuid"], now))
 
-    def _mount_external(self, conn, current, metadata, now, target=None, pending=None):
+    def _mount_external(self, conn, current, metadata, now, target=None, pending=None, automatic=True):
         """Move the holder to one inventory roll in the caller's transaction."""
         self._unmount_external(conn, current, now)
         pending_json = json.dumps(pending) if pending else None
         if target:
             tray_uuid = target['tray_uuid']
-            conn.execute("""UPDATE spools SET is_active = 1, last_seen = ?, external_pending = ?
+            conn.execute("""UPDATE spools SET is_active = 1, last_seen = ?, external_pending = ?, registration=NULL,
+                            last_ams_unit=NULL, last_tray_slot=NULL
                             WHERE tray_uuid = ?""", (now, pending_json, tray_uuid))
+            if current and current['is_rfid'] and not pending:
+                # The operator matched this specific physical mount to a saved roll.
+                conn.execute("""UPDATE spools SET reported_tray_uuid=?, tag_uid=?, is_rfid=1
+                                WHERE tray_uuid=?""", (current['reported_tray_uuid'], current['tag_uid'], tray_uuid))
         else:
             tray_uuid = 'EXTERNAL_' + uuid.uuid4().hex
             default_weight = not metadata.get('is_rfid')
@@ -332,6 +367,8 @@ class FilamentTracker:
                 (tray_uuid, metadata.get('material_type') or '', metadata.get('color_hex') or '',
                  now, now, int(not default_weight), pending_json, DEFAULT_UNTAGGED_WEIGHT_G if default_weight else None,
                  100 if default_weight else None, now if default_weight else None, int(default_weight)))
+            if automatic:
+                conn.execute("UPDATE spools SET registration='auto' WHERE tray_uuid=?", (tray_uuid,))
             self._update_reported_fields(conn, tray_uuid, metadata)
             self._record_level(conn, None, self._mounted_external(conn), now)
         conn.execute("INSERT INTO spool_mount_events (tray_uuid, event_type, timestamp) VALUES (?, 'mounted', ?)",
@@ -360,12 +397,12 @@ class FilamentTracker:
             cleared = all(key in changes and changes[key] is None for key in identity)
             if cleared:
                 self._live_external = {}
-                if not selected:
-                    self._external_inventory_matched = False
-                    self._unmount_external(conn, current, now)
-                    return
+                self._external_inventory_matched = False
+                self._unmount_external(conn, current, now)
+                return
             if current is None:
-                if any(changes.get(key) for key in identity) or selected:
+                if (any(changes.get(key) for key in identity) or changes.get('is_rfid')
+                        or (selected and not self._external_reported)):
                     self._external_inventory_matched = True
                     self._mount_external(conn, None, self._live_external, now)
                 return
@@ -383,14 +420,14 @@ class FilamentTracker:
                     del pending[key]
                 # Only the confirming report can attribute physical readings to this roll.
                 # Older cached values may still describe the spool that just came off.
-                for key in ('is_rfid', 'spool_weight', 'remain_percent', 'zero_without_weight'):
+                for key in ('is_rfid', 'reported_tray_uuid', 'tag_uid', 'spool_weight', 'remain_percent', 'zero_without_weight'):
                     if key not in changes:
                         self._live_external.pop(key, None)
                 changes = dict(self._live_external)
             self._external_inventory_matched = True
 
             # Explicitly registering a new roll accepts its next material and color updates.
-            conflict = False
+            conflict = self._different_tag(current, changes)
             preset_change = changes.get(profile_id) and changes[profile_id] != current[profile_id]
             for key in identity:
                 if key not in changes:
@@ -401,6 +438,7 @@ class FilamentTracker:
                     if key == 'color_hex' or not preset_change:
                         conflict = True
             if conflict:
+                self._live_external = dict(changes)
                 self._mount_external(conn, current, changes, now)
                 return
             # A sparse first report can arrive before the tag. Retire only the automatic
@@ -423,6 +461,63 @@ class FilamentTracker:
             return False
         return all(not self._live_external.get(k) or not mounted[k] or self._live_external[k] == mounted[k]
                    for k in ('material_type', 'color_hex', 'filament_profile_id'))
+
+    @staticmethod
+    def _move_balance(conn, target, destination):
+        """Carry the exact baseline and fractional usage when a stored roll changes feed."""
+        if target['source'] == destination:
+            return
+        if destination == 'ams':
+            transfer = """ams_used_mg=external_used_mg, ams_baseline_at=external_baseline_at,
+                          external_used_mg=0, external_baseline_at=NULL"""
+        else:
+            transfer = """external_used_mg=ams_used_mg, external_baseline_at=ams_baseline_at,
+                          ams_used_mg=0, ams_baseline_at=NULL"""
+        conn.execute(f"""UPDATE spools SET source=?, external_pending=NULL, external_weight_default=0,
+                         {transfer} WHERE tray_uuid=?""", (destination, target['tray_uuid']))
+
+    @staticmethod
+    def _insert_ams_roll(conn, uid, unit, slot, tagged, now, automatic):
+        initial = (None, None, None) if tagged else (DEFAULT_UNTAGGED_WEIGHT_G, 100, now)
+        conn.execute("""INSERT INTO spools(tray_uuid, material_type, color_hex, spool_weight, remain_percent,
+                                         diameter, first_seen, last_seen, last_ams_unit, last_tray_slot, is_rfid,
+                                         manual_spool_weight, manual_remain_percent, ams_baseline_at, registration)
+                        VALUES (?, '', '', 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (uid, now, now, unit, slot, int(tagged), *initial, 'auto' if automatic else None))
+
+    def _change_ams_roll(self, conn, current, target, now):
+        unit, slot = current['last_ams_unit'], current['last_tray_slot']
+        conn.execute("UPDATE spools SET is_active=0 WHERE tray_uuid=?", (current['tray_uuid'],))
+        # Keep the live printer configuration on the slot. Manual overrides,
+        # baselines and usage belong only to the chosen inventory row.
+        fields = {key: current[key] for key in (
+            'material_type', 'color_hex', 'color_names', 'filament_name', 'sub_brand',
+            'diameter', 'nozzle_temp_min', 'nozzle_temp_max', 'bed_temp', 'drying_temp',
+            'drying_time', 'filament_profile_id', 'pressure_advance_k', 'calibration_index',
+            'reported_tray_uuid', 'tag_uid', 'is_rfid')}
+        if target:
+            uid = target['tray_uuid']
+            self._move_balance(conn, target, 'ams')
+            if target['is_rfid'] and not current['is_rfid']:
+                # A presence-only report can precede a successful tag read.
+                for key in ('is_rfid', 'tag_uid', 'reported_tray_uuid'):
+                    fields.pop(key)
+            if not current['material_type'] and not current['color_hex']:
+                fields = {k: v for k, v in fields.items() if k in ('is_rfid', 'tag_uid', 'reported_tray_uuid')}
+            conn.execute("""UPDATE spools SET is_active=1, last_seen=?, last_ams_unit=?, last_tray_slot=?,
+                            registration=NULL WHERE tray_uuid=?""", (now, unit, slot, uid))
+        else:
+            tagged = current['is_rfid']
+            uid = ('RFID_' if tagged else SYNTHETIC_ID_PREFIX) + uuid.uuid4().hex
+            self._insert_ams_roll(conn, uid, unit, slot, tagged, now, automatic=False)
+            if tagged:
+                fields.update(spool_weight=current['spool_weight'], remain_percent=current['remain_percent'])
+        self._update_reported_fields(conn, uid, fields)
+        if 0 <= unit < 4:
+            spool_print_usage.observe_mount(conn, unit * 4 + slot, uid, now)
+        mounted = self._mounted_ams(conn, unit, slot)
+        self._record_level(conn, target, mounted, now)
+        return mounted
 
     def _confirmed_feed(self):
         return -1 if self._tray_now == 254 and not self._external_inventory_matched else self._tray_now
@@ -471,6 +566,7 @@ class FilamentTracker:
         self._print_usage.reset_connection()
         with self._db_lock:
             self._tray_now = -1
+            self._tray_mask = None
             self._external_reported = False
             self._live_external = {}
             self._humidity_samples.clear()
@@ -519,9 +615,14 @@ class FilamentTracker:
                     self._tray_now = int(ams_payload['tray_now'])
                 except (TypeError, ValueError):
                     self._tray_now = -1
-            ams_units = ams_payload.get("ams", [])
-            if not ams_units:
-                return
+            ams_units = ams_payload.get("ams") or []
+            # A physical presence mask can arrive by itself, before the cached
+            # tray profile disappears. Only the four standard AMS banks use it.
+            mask = ams_payload.get("tray_exist_bits")
+            if isinstance(mask, str) and re.fullmatch(r'[0-9a-fA-F]{1,8}', mask):
+                mask = int(mask, 16)
+            if type(mask) is not int or mask < 0:
+                mask = None
             now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
             # Capture per-unit environment data (temp, humidity, tray count)
             for unit in ams_units:
@@ -562,89 +663,112 @@ class FilamentTracker:
                     info["tray_count"] = max(info["tray_count"], slot_count)
                 self._ams_info[uid] = info
 
-            if not any('tray' in unit for unit in ams_units):
+            if mask is None and not any('tray' in unit for unit in ams_units):
                 return  # Environment-only report; inventory is unchanged.
 
             with self._db_lock, closing(self._get_conn()) as conn, conn:
+                missing_profiles = set()
+                if mask is not None:
+                    self._tray_mask = mask
+                    # Some printers only send the updated presence bits on insertion.
+                    # Limit newly discovered rolls to slots on known AMS units.
+                    missing_profiles = {(uid, tid) for uid, info in self._ams_info.items()
+                                        if 0 <= uid < 4 for tid in range(min(info['tray_count'], 4))
+                                        if mask & (1 << (uid * 4 + tid))}
+                    active = conn.execute("""SELECT last_ams_unit, last_tray_slot FROM spools
+                                             WHERE source='ams' AND is_active=1
+                                             AND last_ams_unit BETWEEN 0 AND 3 AND last_tray_slot BETWEEN 0 AND 3""")
+                    for uid, tid in active.fetchall():
+                        missing_profiles.discard((uid, tid))
+                        if not mask & (1 << (uid * 4 + tid)):
+                            self._update_ams_tray(conn, uid, {'id': tid}, now)
                 for unit in ams_units:
                     ams_id = int(unit.get('id', 0))
-                    if unit.get('tray') == []:
+                    if unit.get('tray') == [] and (mask is None or ams_id >= 4):
                         conn.execute("UPDATE spools SET is_active=0 WHERE source='ams' AND last_ams_unit=?", (ams_id,))
                         if 0 <= ams_id < 4:
                             conn.execute("""UPDATE ams_slot_mounts SET removed_at=?
                                             WHERE slot BETWEEN ? AND ? AND removed_at IS NULL""",
                                          (now, ams_id * 4, ams_id * 4 + 3))
                     for tray in unit.get('tray', []):
-                        self._update_ams_tray(conn, ams_id, tray, now)
+                        tray_id = int(tray.get('id', 0))
+                        standard = 0 <= ams_id < 4 and 0 <= tray_id < 4
+                        # A late profile delta cannot refill a physically empty slot.
+                        if standard and self._tray_mask is not None and not self._tray_mask & (1 << (ams_id * 4 + tray_id)):
+                            continue
+                        missing_profiles.discard((ams_id, tray_id))
+                        self._update_ams_tray(conn, ams_id, tray, now, present=standard and mask is not None)
+                for uid, tid in sorted(missing_profiles):
+                    self._update_ams_tray(conn, uid, {'id': tid}, now, present=True)
 
             self._refresh_alerts()
 
         except Exception as e:
             logger.error(f"Error processing AMS data: {e}", exc_info=True)
 
-    def _update_ams_tray(self, conn, ams_id, tray, now):
+    @staticmethod
+    def _new_ams_id(conn, identifiers):
+        # Preserve existing first-use RFID URLs. Even the same tag can be
+        # on a different refill, so never use a known key for a new mount.
+        reported = identifiers.get('reported_tray_uuid')
+        if reported and not conn.execute("""SELECT 1 FROM spools WHERE tray_uuid=?
+                                             UNION ALL SELECT 1 FROM ams_slot_mounts WHERE tray_uuid=? LIMIT 1""",
+                                         (reported, reported)).fetchone():
+            return reported
+        return ('RFID_' if identifiers else SYNTHETIC_ID_PREFIX) + uuid.uuid4().hex
+
+    def _update_ams_tray(self, conn, ams_id, tray, now, present=False):
         tray_id = int(tray.get('id', 0))
-        current = conn.execute("""SELECT * FROM spools WHERE source = 'ams' AND is_active = 1
-                                  AND last_ams_unit = ? AND last_tray_slot = ?""",
-                               (ams_id, tray_id)).fetchone()
-        tray_uuid = tray.get('tray_uuid') or ''
-        has_rfid = bool(tray_uuid.strip('0'))
-        if (not has_rfid and current and current['is_rfid'] and tray.get('tray_type')
-                and 'tray_uuid' not in tray and 'tag_uid' not in tray):
-            tray_uuid, has_rfid = current['tray_uuid'], True
-        # Some partial reports expose the tag before the full spool UUID arrives.
-        tag_uid = str(tray.get('tag_uid') or '').strip().upper()
-        if not has_rfid and tag_uid.strip('0') and all(c in '0123456789ABCDEF' for c in tag_uid):
-            tagged = conn.execute("""SELECT tray_uuid FROM spools WHERE is_rfid=1 AND UPPER(tag_uid)=?
-                                     ORDER BY last_seen DESC LIMIT 1""", (tag_uid,)).fetchone()
-            tray_uuid = tagged['tray_uuid'] if tagged else 'RFID_' + tag_uid
-            has_rfid = True
-        if not has_rfid:
-            profile = tray_profile(tray)
-            if current and 'tray_type' not in tray and (profile or set(tray) - {'id', 'tray_uuid', 'tag_uid'}):
-                # Untagged tray deltas can repeat the all-zero UUID alongside a new preset or K.
-                tray_uuid, has_rfid = current['tray_uuid'], bool(current['is_rfid'])
-            elif tray.get('tray_type'):
-                color = tray.get('tray_color') or (current['color_hex'] if current else '')
-                preset_change = profile.get('filament_profile_id') and current and profile['filament_profile_id'] != current['filament_profile_id']
-                if current and not current['is_rfid'] and current['color_hex'][:6] == color[:6].upper() and (
-                        current['material_type'] == tray['tray_type'] or preset_change):
-                    tray_uuid = current['tray_uuid']
-                else:
-                    tray_uuid = f"{SYNTHETIC_ID_PREFIX}{tray['tray_type']}_{color[:6].upper()}"
-                    remembered = conn.execute("""SELECT tray_uuid FROM spools WHERE source='ams' AND is_rfid=0
-                        AND is_active=0 AND last_ams_unit=? AND last_tray_slot=? AND material_type=?
-                        AND UPPER(SUBSTR(color_hex,1,6))=? ORDER BY last_seen DESC LIMIT 1""",
-                        (ams_id, tray_id, tray['tray_type'], color[:6].upper())).fetchone()
-                    occupied = conn.execute("""SELECT 1 FROM spools WHERE tray_uuid=?
-                        AND (last_ams_unit!=? OR last_tray_slot!=?)""", (tray_uuid, ams_id, tray_id)).fetchone()
-                    if remembered:
-                        tray_uuid = remembered['tray_uuid']
-                    elif occupied:
-                        tray_uuid += f"__AMS{ams_id}_{tray_id}"
-            else:
-                tray_uuid = ''
-        if current and current['tray_uuid'] != tray_uuid:
+        current = self._mounted_ams(conn, ams_id, tray_id)
+        identifiers = tray_identifiers(tray)
+        profile = tray_profile(tray, bool(identifiers))
+        material = profile.get('material_type')
+        empty = not present and not identifiers and (
+            set(tray) == {'id'} or ('tray_type' in tray and not material))
+        if empty:
+            if current:
+                conn.execute("UPDATE spools SET is_active=0 WHERE tray_uuid=?", (current['tray_uuid'],))
+            if 0 <= ams_id < 4 and 0 <= tray_id < 4:
+                spool_print_usage.observe_mount(conn, ams_id * 4 + tray_id, None, now)
+            return
+        if not current and not (identifiers or material or present):
+            return  # A sparse calibration or weight delta cannot populate an empty slot.
+
+        # Only the occupant of this slot is eligible for an automatic update.
+        # A different slot, removed roll, matching color or archived tag never qualifies.
+        same = current is not None
+        if current and identifiers:
+            same = bool(current['is_rfid']) and not self._different_tag(current, identifiers)
+            if (not current['is_rfid'] and (not current['material_type'] or not material
+                    or material == current['material_type']) and (not current['color_hex']
+                    or not profile.get('color_hex') or profile['color_hex'] == current['color_hex'])):
+                # RFID can arrive after the initial untagged reading.
+                self._correct_registration(conn, current)
+        elif current and material:
+            # An all-zero tag can be a temporary read failure. The same
+            # occupied slot and unchanged profile still describe this mount.
+            color = profile.get('color_hex')
+            preset = profile.get('filament_profile_id')
+            same = (not color or not current['color_hex'] or color[:6] == current['color_hex'][:6].upper()) and (
+                not current['material_type'] or current['material_type'] == material
+                or (preset and preset != current['filament_profile_id']))
+            if current['is_rfid'] and 'tray_uuid' not in tray and 'tag_uid' not in tray:
+                same = True
+        if not same and current:
             conn.execute("UPDATE spools SET is_active=0 WHERE tray_uuid=?", (current['tray_uuid'],))
+        before = current if same else None
+        has_rfid = bool(identifiers or (same and current['is_rfid']))
+        if same:
+            tray_uuid = current['tray_uuid']
+            conn.execute("UPDATE spools SET last_seen=? WHERE tray_uuid=?", (now, tray_uuid))
+        else:
+            tray_uuid = self._new_ams_id(conn, identifiers)
+            self._insert_ams_roll(conn, tray_uuid, ams_id, tray_id, has_rfid, now, automatic=True)
         if 0 <= ams_id < 4 and 0 <= tray_id < 4:
             spool_print_usage.observe_mount(conn, ams_id * 4 + tray_id, tray_uuid, now)
-        if not tray_uuid:
-            return
-        before = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (tray_uuid,)).fetchone()
-        # A new untagged roll starts full. Keep this estimate separate from printer readings
-        # and leave the saved weights untouched when an existing roll is seen again.
-        initial_weight = (None, None, None) if has_rfid else (DEFAULT_UNTAGGED_WEIGHT_G, 100, now)
-        conn.execute("""INSERT INTO spools(tray_uuid, material_type, color_hex, spool_weight, remain_percent,
-                                         diameter, first_seen, last_seen, last_ams_unit, last_tray_slot, is_rfid,
-                                         manual_spool_weight, manual_remain_percent, ams_baseline_at)
-                        VALUES (?, '', '', 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(tray_uuid) DO UPDATE SET last_seen=excluded.last_seen,
-                          last_ams_unit=excluded.last_ams_unit, last_tray_slot=excluded.last_tray_slot,
-                          is_active=1, is_rfid=excluded.is_rfid""",
-                     (tray_uuid, now, now, ams_id, tray_id, int(has_rfid), *initial_weight))
-        profile = tray_profile(tray, has_rfid)
-        if 'tag_uid' in tray:
-            profile['tag_uid'] = tray['tag_uid']
+        if has_rfid and not identifiers:
+            profile = tray_profile(tray, True)
+        profile.update(identifiers)
         if 'cols' in tray:
             profile['color_names'] = json.dumps(tray['cols']) if tray['cols'] else None
         self._update_reported_fields(conn, tray_uuid, profile)
@@ -891,7 +1015,8 @@ class FilamentTracker:
             with tracker._db_lock:
                 conn = tracker._get_conn()
                 try:
-                    rows = conn.execute("SELECT * FROM spools ORDER BY is_active DESC, last_seen DESC").fetchall()
+                    rows = conn.execute("""SELECT * FROM spools WHERE registration IS NOT 'superseded'
+                                           ORDER BY is_active DESC, last_seen DESC""").fetchall()
                     return jsonify([tracker._spool_to_dict(r) for r in rows])
                 finally:
                     conn.close()
@@ -906,8 +1031,9 @@ class FilamentTracker:
                 finally:
                     conn.close()
 
-        @app.route('/api/external-spool/replace', methods=['POST'])
-        def api_external_replace():
+        @app.post('/api/external-spool/replace', defaults={'source': 'external'})
+        @app.post('/api/ams-spool/replace', defaults={'source': 'ams'})
+        def api_replace_roll(source):
             auth_error = require_api_key()
             if auth_error:
                 return auth_error
@@ -916,33 +1042,50 @@ class FilamentTracker:
                 return jsonify({"error": "Expected a JSON object"}), 400
             if 'tray_uuid' in data and (not isinstance(data['tray_uuid'], str) or not data['tray_uuid']):
                 return jsonify({"error": "Invalid spool ID"}), 400
-            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+            ams = source == 'ams'
+            unit, slot = data.get('ams_unit'), data.get('tray_slot')
+            if ams and (type(unit) is not int or not 0 <= unit <= 255
+                        or type(slot) is not int or not 0 <= slot < 4
+                        or not isinstance(data.get('expected_tray_uuid'), str) or not data['expected_tray_uuid']):
+                return jsonify(error="Select a loaded AMS slot and its current roll."), 400
             with tracker._db_lock, closing(tracker._get_conn()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
-                current = tracker._mounted_external(conn)
+                now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                current = tracker._mounted_ams(conn, unit, slot) if ams else tracker._mounted_external(conn)
                 current_id = current['tray_uuid'] if current else None
                 if 'expected_tray_uuid' in data and data['expected_tray_uuid'] != current_id:
                     return jsonify({"error": "The mounted spool changed. Refresh and try again."}), 409
                 target = None
                 if 'tray_uuid' in data:
-                    target = conn.execute("SELECT * FROM spools WHERE source = 'external' AND tray_uuid = ?",
+                    target = conn.execute("SELECT * FROM spools WHERE registration IS NOT 'superseded' AND tray_uuid=?",
                                           (data['tray_uuid'],)).fetchone()
                     if target is None:
-                        return jsonify({"error": "Stored external spool not found"}), 404
+                        return jsonify({"error": "Stored spool not found."}), 404
                     if target['tray_uuid'] == current_id:
                         return jsonify(tracker._spool_to_dict(target))
-                metadata = {key: (current[key] or None) if current else None
-                            for key in ('material_type', 'color_hex')}
-                # Metadata inherited by a new roll is provisional until the printer reports it.
-                pending = metadata if target is None else {
-                    key: value for key, value in metadata.items() if value != (target[key] or None)
-                }
-                if target and current and target['filament_profile_id'] and current['filament_profile_id'] != target['filament_profile_id']:
-                    pending['filament_profile_id'] = current['filament_profile_id']
-                tracker._mount_external(conn, current, metadata, now, target=target, pending=pending)
-                mounted = tracker._mounted_external(conn)
-                tracker._external_inventory_matched = tracker._external_matches(mounted)
-                return jsonify(tracker._spool_to_dict(mounted))
+                    if target['is_active']:
+                        return jsonify(error="This roll is already loaded elsewhere. Refresh and try again."), 409
+                    tracker._correct_registration(conn, current)
+                if ams:
+                    mounted = tracker._change_ams_roll(conn, current, target, now)
+                else:
+                    metadata = {key: (current[key] or None) if current else None
+                                for key in ('material_type', 'color_hex')}
+                    # A stored roll must not receive readings from a different printer preset.
+                    pending = metadata if target is None else {
+                        key: value for key, value in metadata.items() if value != (target[key] or None)
+                    }
+                    if target and current and target['filament_profile_id'] and current['filament_profile_id'] != target['filament_profile_id']:
+                        pending['filament_profile_id'] = current['filament_profile_id']
+                    if target:
+                        tracker._move_balance(conn, target, 'external')
+                    tracker._mount_external(conn, current, metadata, now, target=target, pending=pending, automatic=False)
+                    mounted = tracker._mounted_external(conn)
+                    tracker._external_inventory_matched = tracker._external_matches(mounted)
+                tracker._print_usage.recorded_feed = None
+                result = tracker._spool_to_dict(mounted)
+            tracker._refresh_alerts()
+            return jsonify(result)
 
         @app.route('/api/spools/<tray_uuid>')
         def api_spool_detail(tray_uuid):
@@ -1080,9 +1223,10 @@ class FilamentTracker:
                 if previous is None:
                     return jsonify({"error": "Not found"}), 404
                 now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                updates['registration'] = None
                 untagged_ams = previous['source'] == 'ams' and not previous['is_rfid']
-                if 'manual_remaining_grams' in updates and not untagged_ams:
-                    return jsonify({"error": "Gram baseline requires an untagged AMS spool"}), 400
+                if 'manual_remaining_grams' in updates and previous['is_rfid']:
+                    return jsonify({"error": "Gram baseline requires an untagged spool"}), 400
                 if untagged_ams and updates.keys() & {'manual_remaining_grams', 'manual_remain_percent',
                                                      'manual_spool_weight', 'weight_offset'}:
                     if 'manual_remain_percent' in updates:
@@ -1092,11 +1236,13 @@ class FilamentTracker:
                         updates['ams_baseline_at'] = now
                     elif previous['manual_remaining_grams'] is None:
                         updates['ams_baseline_at'] = now
-                if previous['source'] == 'external' and updates.keys() & {'manual_remain_percent', 'manual_spool_weight', 'weight_offset'}:
-                    if updates.keys() & {'manual_remain_percent', 'manual_spool_weight'}:
+                if previous['source'] == 'external' and updates.keys() & {'manual_remaining_grams', 'manual_remain_percent', 'manual_spool_weight', 'weight_offset'}:
+                    if updates.keys() & {'manual_remaining_grams', 'manual_remain_percent', 'manual_spool_weight'}:
                         updates['external_weight_default'] = 0
                     updates['external_baseline_at'] = now
                     if 'manual_remain_percent' in updates:
+                        updates.setdefault('manual_remaining_grams', None)
+                    if 'manual_remaining_grams' in updates:
                         updates['external_used_mg'] = 0
                 set_clause = ', '.join(f"{key} = ?" for key in updates)
                 conn.execute(f"UPDATE spools SET {set_clause} WHERE tray_uuid = ?", (*updates.values(), tray_uuid))
@@ -1272,6 +1418,8 @@ class FilamentTracker:
     def _spool_to_dict(self, row) -> dict:
         d = dict(row)
         d.pop('external_pending', None)
+        d.pop('registration', None)
+        d.pop('reported_tray_uuid', None)
         d.pop('external_weight_default', None)
         mounted = d['is_active'] and (d['source'] == 'ams' or self._external_matches(row))
         self._add_profile_labels(d, mounted)

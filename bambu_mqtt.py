@@ -136,6 +136,18 @@ STAGE_CATEGORIES = {
 }
 
 
+def tray_identifiers(tray):
+    """Hardware identifiers can be missing, all zero, or delivered independently."""
+    fields = {}
+    for key, column in (('tray_uuid', 'reported_tray_uuid'), ('tag_uid', 'tag_uid')):
+        value = tray.get(key)
+        if isinstance(value, str):
+            value = value.strip().upper()
+            if value.strip('0-') and re.fullmatch(r'[0-9A-F-]+', value):
+                fields[column] = value
+    return fields
+
+
 def tray_profile(tray, has_rfid=False):
     """Decode fields actually supplied by the printer, including its unknown sentinels."""
     fields = {}
@@ -224,6 +236,8 @@ class PrinterState:
 
         tray = report.get('vt_tray')  # Legacy single external holder
         slots = report.get('vir_slot')
+        if 'vt_tray' not in report and not isinstance(slots, list):
+            return  # An invalid update is not evidence of an empty holder.
         if isinstance(slots, list) and slots:
             # Newer X1C firmware identifies its main holder as 255, even
             # though the currently selected external feed is ams.tray_now=254.
@@ -231,23 +245,26 @@ class PrinterState:
             if main is None and len(slots) == 1 and isinstance(slots[0], dict):
                 main = slots[0]
             if main is not None:
-                tray = {**(tray if isinstance(tray, dict) else {}), **main}
+                tray = main if set(main) <= {'id'} else {**(tray if isinstance(tray, dict) else {}), **main}
             elif 'vt_tray' not in report:
                 return
 
-        if tray is None or tray == {}:
+        if tray is None or (isinstance(tray, dict) and set(tray) <= {'id'}):
             self.external_spool = None
             return {'material_type': None, 'color_hex': None}
         if not isinstance(tray, dict):
             return
 
-        # Missing fields in a delta retain their previous values. An explicit
-        # empty value or a full snapshot replaces the corresponding metadata.
-        changes = {'material_type': None, 'color_hex': None} if str(report.get('msg')) == '0' else {}
-        has_rfid = any(isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{8,32}', value) and value.strip('0')
-                       for value in (tray.get('tag_uid'), tray.get('tray_uuid')))
-        changes.update(tray_profile(tray, has_rfid=has_rfid))
-        if has_rfid:
+        # Temperature, calibration or level updates can omit the type and color.
+        # Empty virtual holders may still report an all-zero color.
+        identifiers = tray_identifiers(tray)
+        changes = tray_profile(tray, has_rfid=bool(identifiers))
+        if (not identifiers and 'tray_type' in tray and not tray.get('tray_type')
+                and changes.get('color_hex') in (None, '00000000')):
+            self.external_spool = None
+            return {'material_type': None, 'color_hex': None}
+        if identifiers:
+            changes.update(identifiers)
             changes['is_rfid'] = 1
         previous = self.external_spool or {'material_type': None, 'color_hex': None}
         merged = {key: changes.get(key, previous.get(key)) for key in ('material_type', 'color_hex')}

@@ -507,8 +507,9 @@ function renderAMS(spools) {
     if (!bank) bank = addLoadedBank(container);
     bank.appendChild(createLoadedCard('External spool', 'external', holder, trayNow === X1C_EXTERNAL_TRAY));
 
-    document.getElementById('change-external-spool').onclick = () =>
-        openExternalChange(statusData.external_spool?.inventory_tray_uuid || external?.tray_uuid || null);
+    document.getElementById('change-external-spool').onclick = () => openRollChange({
+        source: 'external', tray_uuid: statusData.external_spool?.inventory_tray_uuid || external?.tray_uuid || null,
+    });
 }
 
 function addLoadedBank(container) {
@@ -742,60 +743,95 @@ function timestampLabel(timestamp) {
     return utcDate(timestamp).toLocaleString();
 }
 
-function openExternalChange(currentId) {
+function rollLocation(spool) {
+    if (spool.source === 'external') return 'External spool';
+    const unit = spool.last_ams_unit, slot = spool.last_tray_slot;
+    if (Number.isInteger(unit) && Number.isInteger(slot)) return `AMS ${unit + 1}-${slot + 1}`;
+    return '';
+}
+
+function storedRollLabel(spool) {
+    const amount = quantity(spool.remaining_grams, ' g', quantity(spool.remain_percent, '%', 'Weight unknown'));
+    return [spoolName(spool), amount, ...presetSummary(spool, true, true), colorLabel(spool.color_hex),
+        rollLocation(spool), timestampLabel(spool.last_seen), spool.tray_uuid.slice(-6)].filter(Boolean).join(' · ');
+}
+
+function openRollChange(spool) {
+    const external = spool.source === 'external';
+    const location = rollLocation(spool);
+    if (!location) return;
+    // Capture the mount shown when the dialog opened. Polling must never retarget a pending change.
+    const currentId = spool.tray_uuid || spool.inventory_tray_uuid || null;
+    const mount = external ? {} : { ams_unit: spool.last_ams_unit, tray_slot: spool.last_tray_slot };
+    const route = external ? '/api/external-spool/replace' : '/api/ams-spool/replace';
     const overlay = document.getElementById('modal-overlay');
     const modal = document.getElementById('modal-content');
+    refreshUsageHistory = null;
     modal.innerHTML = `
         <button type="button" class="modal-close" aria-label="Close">&times;</button>
-        <div class="modal-header"><h3 class="modal-title">Change external spool</h3></div>
+        <div class="modal-header"><h3 class="modal-title">Change roll · ${location}</h3></div>
         <form>
             <div class="editable-field">
-                <label for="external-roll">Roll on the external holder</label>
-                <select id="external-roll"><option value="">New roll</option></select>
-                <span class="field-hint">Choose New roll for a fresh spool, even if its material and color match. A new untagged roll starts at 1,000 g.</span>
+                <label for="roll-choice">Roll to track</label>
+                <select id="roll-choice" aria-describedby="roll-preview"><option value="">New roll</option></select>
+                <p id="roll-preview" aria-live="polite"></p>
+                <span class="field-hint">Tracker starts a new roll when it detects a reload. To reuse a stored roll's remaining weight and history, select it before printing. This changes Tracker only.</span>
             </div>
             <div class="modal-actions">
-                <button class="save-btn" type="submit">Load this roll</button>
+                <button class="save-btn" type="submit">Register new roll</button>
                 <span class="form-message" role="status"></span>
             </div>
         </form>`;
     const select = modal.querySelector('select');
-    const stored = spoolsData.filter(s => s.source === 'external' && !s.is_active);
+    const stored = spoolsData.filter(s => !s.is_active && s.tray_uuid !== currentId);
     if (stored.length) {
         const group = document.createElement('optgroup');
         group.label = 'Previously tracked rolls';
         for (const spool of sortSpools(stored, 'last_seen')) {
             const option = document.createElement('option');
             option.value = spool.tray_uuid;
-            option.textContent = [spoolName(spool), ...presetSummary(spool, true, true), colorLabel(spool.color_hex),
-                timestampLabel(spool.last_seen), spool.tray_uuid.slice(-6)].filter(Boolean).join(' · ');
+            option.textContent = storedRollLabel(spool);
             group.appendChild(option);
         }
         select.appendChild(group);
     }
     modal.querySelector('.modal-close').onclick = closeModal;
     const form = modal.querySelector('form');
+    const button = form.querySelector('button');
+    const message = form.querySelector('.form-message');
+    const preview = form.querySelector('#roll-preview');
+    select.onchange = () => {
+        preview.textContent = select.value ? select.selectedOptions[0].textContent
+            : 'Use New roll if Tracker missed a change. A new untagged roll starts at 1,000 g.';
+        button.textContent = select.value ? 'Use selected roll' : 'Register new roll';
+        message.textContent = '';
+    };
+    select.onchange();
     form.onsubmit = async (event) => {
         event.preventDefault();
-        const button = form.querySelector('button');
         if (button.disabled) return;
-        button.disabled = true;
-        const payload = { expected_tray_uuid: currentId };
+        button.disabled = select.disabled = true;
+        message.textContent = '';
+        const payload = { ...mount, expected_tray_uuid: currentId };
         if (select.value) payload.tray_uuid = select.value;
         try {
-            const response = await fetch('/api/external-spool/replace', {
+            const response = await fetch(route, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
                 body: JSON.stringify(payload),
             });
             const result = await response.json();
+            if (response.status === 409) {
+                message.textContent = result.error || 'The mounted roll changed. Reopen this dialog.';
+                await loadAll();
+                return;
+            }
             if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
             await loadAll();
             if (overlay.classList.contains('open') && modal.contains(form)) await openDetail(result.tray_uuid);
         } catch (err) {
-            form.querySelector('.form-message').textContent = err.message;
-        } finally {
-            button.disabled = false;
+            message.textContent = err.message;
+            button.disabled = select.disabled = false;
         }
     };
     overlay.classList.add('open');
@@ -826,6 +862,7 @@ function closeModal() {
 function openExternalPrinterDetails(spool) {
     const modal = document.getElementById('modal-content');
     modal.innerHTML = `<button type="button" class="modal-close" aria-label="Close">&times;</button>
+        <button type="button" class="change-spool-btn" id="modal-change-roll">Change roll</button>
         <div id="modal-spool-info" data-live-external="true"></div>
         <p class="field-hint">These are the settings reported by the printer for its external holder.</p>`;
     modal.querySelector('.modal-close').onclick = closeModal;
@@ -839,14 +876,20 @@ function refreshOpenSpool(spools) {
     if (panel.dataset.liveExternal) {
         const spool = externalOnHolder(spools);
         if (spool) renderSpoolInfo({ ...spool, source: 'external', is_active: true });
-        else panel.textContent = 'External spool not reported';
+        else {
+            panel.textContent = 'External spool not reported';
+            document.getElementById('modal-change-roll').hidden = true;
+        }
         return;
     }
     const spool = spools.find(s => s.tray_uuid === panel.dataset.trayUuid);
     if (spool) {
         renderSpoolInfo(withPrinterSettings(spool));
         refreshUsageHistory?.(spool);
-    } else panel.textContent = 'Spool no longer in inventory.';
+    } else {
+        panel.textContent = 'Spool no longer in inventory.';
+        document.getElementById('modal-change-roll').hidden = true;
+    }
 }
 
 function positiveQuantity(value, unit) {
@@ -888,6 +931,13 @@ function renderSpoolInfo(spool) {
     const used = spool.estimated_used_grams ?? spool.external_estimated_grams;
     const location = external ? 'External spool holder' : `AMS ${(spool.last_ams_unit || 0) + 1}, Slot ${(spool.last_tray_slot || 0) + 1}`;
     const live = mismatchedExternal(spool) ? statusData.external_spool : null;
+    const change = document.getElementById('modal-change-roll');
+    change.hidden = !spool.is_active || !rollLocation(spool);
+    change.onclick = () => {
+        if (change.hidden || document.getElementById('modal-save-btn')?.disabled) return;
+        if (change.dataset.edited && !confirm('Discard unsaved edits and choose another roll?')) return;
+        openRollChange(spool);
+    };
     const details = [
         ['Remaining', weightSummary(spool)],
         ...(used > 0
@@ -1083,10 +1133,11 @@ function setupColorEditor(spool) {
 function renderModal(spool) {
     const modal = document.getElementById('modal-content');
     const external = spool.source === 'external';
-    const untagged = spool.source === 'ams' && spool.is_rfid === 0;
+    const untagged = spool.is_rfid === 0;
     const events = external ? (spool.events || []) : [];
     modal.innerHTML = `
         <button class="modal-close" aria-label="Close" id="modal-close-btn">&times;</button>
+        <button type="button" class="change-spool-btn" id="modal-change-roll" hidden>Change roll</button>
         <div id="modal-spool-info" data-tray-uuid="${escapeHtml(spool.tray_uuid)}"></div>
 
         <div class="editable-field">
@@ -1198,6 +1249,12 @@ function renderModal(spool) {
     // Attach event listeners (inline onclick is blocked by CSP)
     document.getElementById('modal-close-btn').addEventListener('click', closeModal);
     document.getElementById('modal-save-btn').addEventListener('click', () => saveSpool(spool));
+    const changeRoll = document.getElementById('modal-change-roll');
+    const markEdited = () => { changeRoll.dataset.edited = 'true'; };
+    document.getElementById('use-printer-color').addEventListener('click', markEdited);
+    for (const field of modal.querySelectorAll('.editable-field :is(input:not([type="search"]), select, textarea)')) {
+        field.addEventListener('input', markEdited);
+    }
     if (external || untagged) {
         const percent = document.getElementById('edit-percent');
         percent.addEventListener('input', () => { percent.dataset.edited = 'true'; });

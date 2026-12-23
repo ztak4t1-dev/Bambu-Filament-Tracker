@@ -295,9 +295,14 @@ class ExternalInventoryTest(unittest.TestCase):
         self.start_tracker()
         self.assertEqual('GFG50', slots()[2]['filament_profile_id'])
         send([{'id': '2'}])
+        self.assertNotIn(2, slots())
         send([{'id': '2', 'tray_type': 'PETG', 'tray_color': '000000FF', 'tray_info_idx': 'GFG50'}])
-        self.assertEqual(inventory[2]['tray_uuid'], slots()[2]['tray_uuid'])
-        self.assertEqual(3, len(self.inventory()))
+        self.assertNotEqual(inventory[2]['tray_uuid'], slots()[2]['tray_uuid'])
+        self.assertEqual('GFG50', slots()[2]['filament_profile_id'])
+        self.assertEqual({0, 2, 3}, set(slots()))
+        self.assertEqual(4, len(self.inventory()))
+        previous = next(s for s in self.inventory() if s['tray_uuid'] == inventory[2]['tray_uuid'])
+        self.assertFalse(previous['is_active'])
 
     def test_external_authoritative_profile_and_default_reference(self):
         self.report(vt_tray={'id': '255', 'tray_type': 'PETG', 'tray_color': 'FFFFFFFF', 'tray_info_idx': 'GFG50',

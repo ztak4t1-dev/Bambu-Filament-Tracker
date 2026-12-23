@@ -328,8 +328,18 @@ class CancelRecoveryTests(unittest.TestCase):
         self.cancel(3 * 86400, 25)
         self.at(3 * 86400 + 750)
         self.assertEqual(0, self.sync_history(previous))
-        self.assertEqual(992, self.detail()["remaining_grams"])
-        self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
+        original = self.detail()
+        self.assertFalse(original["is_active"])
+        self.assertEqual(992, original["remaining_grams"])
+        self.assertEqual(1, len(original["print_usage"]))
+        api = self.tracker._app.test_client()
+        active, = api.get("/api/spools/active").get_json()
+        self.assertNotEqual(original["tray_uuid"], active["tray_uuid"])
+        self.assertEqual(1000, active["remaining_grams"])
+        retry, = api.get("/api/spools/" + active["tray_uuid"]).get_json()["print_usage"]
+        self.assertEqual(25, retry["progress"])
+        self.assertIsNone(retry.get("repeat_plan"))
+        self.assertIsNone(retry["estimated_grams"])
 
     def test_late_cloud_record_withdraws_unconfirmed_suggestion(self):
         previous = self.hit(11, -700, 80, end_delta=0)

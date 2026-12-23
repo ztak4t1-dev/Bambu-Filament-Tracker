@@ -233,8 +233,9 @@ def has_pending_external(conn):
         JOIN spools s ON s.tray_uuid = f.tray_uuid
         WHERE j.open = 0 AND (j.task IS NOT NULL OR j.name IS NOT NULL
                               OR (j.terminal_state IN ('FAILED','CANCELED','CANCELLED') AND j.ended_at IS NOT NULL))
-          AND s.source = 'external' AND s.manual_remain_percent IS NOT NULL
-          AND COALESCE(s.manual_spool_weight, s.spool_weight, 0) > 0
+          AND s.source = 'external' AND (s.manual_remaining_grams IS NOT NULL OR
+              (s.manual_remain_percent IS NOT NULL AND COALESCE(s.manual_spool_weight, s.spool_weight, 0) > 0))
+          AND NOT EXISTS (SELECT 1 FROM ams_print_slots a WHERE a.job_id=j.id)
           AND f.timestamp >= s.external_baseline_at
           AND NOT EXISTS (SELECT 1 FROM print_usage_adjustments m WHERE m.job_id=j.id AND m.tray_uuid=f.tray_uuid)
           AND (COALESCE(j.terminal_state,'') NOT IN ('FAILED','CANCELED','CANCELLED')
@@ -540,8 +541,10 @@ def apply_external_estimate(conn, task, match, record_level):
     used_mg = _usage_mg(job, used_mg)
     if not used_mg or _adjusted(conn, job['id'], roll['tray_uuid']):
         return False
-    if (roll["source"] != "external" or roll["manual_remain_percent"] is None
-            or not (roll["manual_spool_weight"] or roll["spool_weight"])
+    known_level = roll["manual_remaining_grams"] is not None or (
+        roll["manual_remain_percent"] is not None and (roll["manual_spool_weight"] or roll["spool_weight"]))
+    if (roll["source"] != "external" or not known_level
+            or conn.execute("SELECT 1 FROM ams_print_slots WHERE job_id=?", (job['id'],)).fetchone()
             or not roll["external_baseline_at"] or roll["external_baseline_at"] > started):
         return False
     # A swap may have happened between MQTT samples. A whole-plate estimate cannot be apportioned.
@@ -618,7 +621,7 @@ def apply_ams_estimates(conn, task, match, record_level):
             known_percent and (roll["manual_spool_weight"] or roll["spool_weight"] or 0) > 0)
         debit = bool(known_level and roll["ams_baseline_at"] and roll["ams_baseline_at"] <= started)
         if debit:
-            # A later identical untagged replacement can reuse this inventory identity.
+            # A physical remount, including a manual restoration, breaks continuity.
             remounted = conn.execute("""SELECT 1 FROM ams_slot_mounts a JOIN ams_slot_mounts b
                                         ON a.tray_uuid=b.tray_uuid AND a.removed_at<=b.mounted_at
                                         WHERE a.tray_uuid=? AND a.interrupted=0 AND a.removed_at>? LIMIT 1""",
