@@ -128,6 +128,42 @@ class CancelRecoveryTests(unittest.TestCase):
                 self.assertEqual(992, self.detail()["remaining_grams"])
                 self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
 
+    def test_file_identifies_an_untitled_reprint_after_reconnect_between_attempts(self):
+        previous = self.previous_attempt()
+        self.at(745)
+        self.tracker._reset_connection()
+        self.at(800)
+        self.tracker.update_ams_data({"tray_now": "1", "ams": [{"id": "0", "tray": [
+            {"id": "1", "tray_type": "ABS", "tray_color": "FFFFFFFF"}]}]})
+        self.at(900)
+        self.tracker._observe_print({"gcode_state": "RUNNING", "gcode_file": "/cache/Plate.gcode.3mf",
+                                     "ams": {"tray_now": "1"}})
+        self.at(1500)
+        self.tracker._observe_print({"gcode_state": "FAILED", "mc_percent": 25})
+        self.at(1650)
+        self.assertEqual(1, self.sync_history(previous))
+        self.assertEqual(0, self.sync_history(previous))
+        row = self.detail()["print_usage"][0]
+        self.assertEqual(("repeat", "Plate", 20), (row["usage_kind"], row["job_name"], row["estimated_grams"]))
+
+    def test_generic_file_does_not_identify_a_retry_and_proposal_survives_a_prior_gap(self):
+        previous = self.previous_attempt()
+        self.at(750)
+        self.tracker._reset_connection()
+        self.at(810)
+        self.tracker.update_ams_data({"tray_now": "1", "ams": [{"id": "0", "tray": [
+            {"id": "1", "tray_type": "ABS", "tray_color": "FFFFFFFF"}]}]})
+        self.at(900)
+        self.tracker._observe_print({"gcode_state": "RUNNING", "gcode_file": "/Metadata/plate_1.gcode",
+                                     "ams": {"tray_now": "1"}})
+        self.at(1500)
+        self.tracker._observe_print({"gcode_state": "FAILED", "mc_percent": 25})
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        row = self.detail()["print_usage"][0]
+        self.assertEqual(20, row["repeat_plan"]["used_grams"])
+        self.assertEqual(992, self.detail()["remaining_grams"])
+
     def test_different_name_or_explicit_task_id_prevents_plan_reuse(self):
         previous = self.previous_attempt()
         self.cancel(900, 25, name="Other plate")

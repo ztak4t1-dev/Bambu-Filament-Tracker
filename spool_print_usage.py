@@ -83,7 +83,8 @@ def install(conn):
         conn.execute('ALTER TABLE ams_print_slots ADD COLUMN confirmed_at TEXT')
     # Existing jobs have no reliable terminal event or progress sample.
     columns = {row[1] for row in conn.execute("PRAGMA table_info(spool_print_jobs)")}
-    for name, kind in (("terminal_state", "TEXT"), ("progress", "INTEGER"), ("ended_at", "TEXT")):
+    for name, kind in (("terminal_state", "TEXT"), ("progress", "INTEGER"), ("ended_at", "TEXT"),
+                       ("file_title", "TEXT")):
         if name not in columns:
             conn.execute(f"ALTER TABLE spool_print_jobs ADD COLUMN {name} {kind}")
 
@@ -304,6 +305,20 @@ def _title(value):
     return ' '.join(value.split()) if isinstance(value, str) else ''
 
 
+def _file_title(path):
+    """Keep just a printable filename. Slicer's generic plate paths identify no model."""
+    if not isinstance(path, str):
+        return None
+    filename = path.replace('\\', '/').rsplit('/', 1)[-1].strip()
+    for suffix in ('.gcode.3mf', '.3mf', '.gcode'):
+        if filename.lower().endswith(suffix):
+            stem = filename[:-len(suffix)].strip()
+            if not stem or stem.lower().removeprefix('plate_').isdigit():
+                return None
+            return stem
+    return None
+
+
 def _stop_matches(job, task, window):
     """Compare independent printer and cloud observations of one attempted print."""
     task_id, started, finished = window
@@ -379,8 +394,9 @@ def match_prints(conn, tasks):
         if not keys and not job['interrupted'] and not job['task'] and job['source'] == 'ams':
             repeat = _repeat_plan(conn, job, plans, conflicts)
             if repeat:
-                if job['name']:
-                    yield repeat
+                task, match = repeat
+                if _title(job['name'] or job['file_title']) == _title(task['title']):
+                    yield task, match
                 continue
         if job['interrupted'] or len(keys) != 1 or keys[0] in conflicts or len(owners[keys[0]]) != 1:
             if index < 6:
@@ -408,12 +424,27 @@ def _repeat_plan(conn, job, plans, conflicts):
             continue
         choices.append((task, started, finished))
     if len(choices) != 1:
+        logger.debug("Stopped print #%d: %d eligible preceding plates", job['id'], len(choices))
         return None
     task, started, finished = choices[0]
-    # Verify the same physical mount was present at the end of the source
-    # plate and through the retry. Operator-confirmed MQTT gaps are allowed.
-    if not _same_mount(conn, job['id'], job['slot'], job['tray_uuid'], finished, job['ended_at']):
+    # The source supplies only a plate weight. The roll to debit is the
+    # one actually observed throughout the retry, never the source roll.
+    if not _same_mount(conn, job['id'], job['slot'], job['tray_uuid'], job['first_feed'], job['ended_at']):
+        logger.info("Stopped print #%d: no continuous mount during retry", job['id'])
         return None
+    identified = _title(job['name'] or job['file_title']) == _title(task['title'])
+    if identified:
+        # A reconnect between attempts is not a gap within the print. Reject
+        # automatic reuse on any observed removal or different occupant.
+        changed = conn.execute("""SELECT 1 FROM ams_slot_mounts WHERE slot=? AND mounted_at<=?
+            AND (removed_at IS NULL OR removed_at>?)
+            AND (tray_uuid!=? OR (removed_at<=? AND interrupted=0)) LIMIT 1""",
+            (job['slot'], job['first_feed'], finished, job['tray_uuid'], job['first_feed'])).fetchone()
+        if changed:
+            logger.info("Stopped print #%d: slot changed before retry", job['id'])
+            return None
+    else:
+        logger.info("Stopped print #%d: preceding plan requires plate confirmation", job['id'])
     mg = _milligrams(task['ams_grams'][job['slot']])
     if not mg or not _usage_mg(job, mg):
         return None
@@ -632,6 +663,9 @@ class PrintUsageRecorder:
             value = _identifier(report.get(key))
             if value:
                 details[field] = value
+        file_title = _file_title(report.get('gcode_file'))
+        if file_title and (state or self.state) in ('RUNNING', 'PREPARE', 'PAUSE'):
+            details['file_title'] = file_title
 
         if state in STOPPED or state in ("FINISH", "IDLE", "PREPARE"):
             if state != self.state:
@@ -691,15 +725,15 @@ class PrintUsageRecorder:
             if current:
                 # A sparse report after reconnect may omit task identifiers.
                 # Restore them so a later job change clears the cached sample.
-                for field in ("task", "start_time", "name"):
+                for field in ("task", "start_time", "name", "file_title"):
                     if current[field]:
                         self.job.setdefault(field, current[field])
                 if self.progress is self._NO_SAMPLE:
                     self.progress = current["progress"]
-            values = tuple(self.job.get(key) for key in ("task", "start_time", "name"))
+            values = tuple(self.job.get(key) for key in ("task", "start_time", "name", "file_title"))
             progress = self.progress if self.progress is not self._NO_SAMPLE else None
             if current and (progress != current["progress"] or any(value != current[k] for k, value in self.job.items())):
-                conn.execute("""UPDATE spool_print_jobs SET task=?, start_time=?, name=?,
+                conn.execute("""UPDATE spool_print_jobs SET task=?, start_time=?, name=?, file_title=?,
                                 progress=? WHERE id=?""", (*values, progress, current["id"]))
             if not observe_feed:
                 return
@@ -712,8 +746,8 @@ class PrintUsageRecorder:
                 self.recorded_feed = None
                 return
             if current is None:
-                job_id = conn.execute("""INSERT INTO spool_print_jobs (task, start_time, name, progress)
-                                         VALUES (?, ?, ?, ?)""", (*values, progress)).lastrowid
+                job_id = conn.execute("""INSERT INTO spool_print_jobs (task, start_time, name, file_title, progress)
+                                         VALUES (?, ?, ?, ?, ?)""", (*values, progress)).lastrowid
             else:
                 job_id = current["id"]
             # On a multicolor print, record each roll once even if the printer switches back.
