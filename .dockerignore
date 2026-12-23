@@ -13,3 +13,6 @@ venv/
 .venv/
 firebase-service-account.json
 AuthKey_*.p8
+
+# Installed from the pinned 3D Filament Profiles archive
+static/brands/marks/

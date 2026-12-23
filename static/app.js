@@ -5,7 +5,18 @@
 const POLL_INTERVAL = 5000; // 5 seconds
 const X1C_EXTERNAL_TRAY = 254;
 const API_KEY = document.querySelector('meta[name="api-key"]')?.content || '';
-const BRAND_LOGOS = new Map(BRAND_ARTWORK.map(brand => [brand.name.toLowerCase(), brand]));
+// Include search spellings for manufacturers without a label image.
+const BRAND_SEARCH_NAMES = new Map([
+    ['SK本舗', ['SK-HONPO']],
+    ['The Filament', ['The Filament (by Spectrum)']],
+]);
+const BRAND_LOGOS = new Map(BRAND_ARTWORK.map(brand => [labelKey(brand.name), brand]));
+for (const brand of BRAND_ARTWORK) {
+    for (const alias of brand.aliases || []) {
+        const key = labelKey(alias);
+        if (!BRAND_LOGOS.has(key)) BRAND_LOGOS.set(key, brand);
+    }
+}
 
 let spoolsData = [];
 let statusData = {};
@@ -72,13 +83,15 @@ function timeAgo(isoStr) {
 }
 
 function spoolName(spool) {
-    return spool.custom_name || spool.filament_name || spool.filament_profile_name ||
+    return spool.custom_name || spool.manual_material_type || spool.filament_name || spool.filament_profile_name ||
         spool.filament_profile_id || spool.material_type || 'Unknown';
 }
 
 function presetSummary(spool, includeMaterial, includeVendor = false) {
     const seen = new Set([spoolName(spool).toLowerCase()]);
-    const fields = [spool.filament_name, spool.filament_profile_name || spool.filament_profile_id,
+    // Presets belong to the printer and can disagree with a manually identified roll.
+    const fields = [!spool.manual_material_type && spool.filament_name,
+        !spool.manual_material_type && (spool.filament_profile_name || spool.filament_profile_id),
         includeVendor && spoolBrand(spool), includeMaterial && spool.material_type];
     return fields.filter(value => {
         if (!value || seen.has(value.toLowerCase())) return false;
@@ -93,6 +106,10 @@ function manufacturer(vendor) {
     return /^(generic|unknown|not reported|n\/a)$/i.test(name) ? '' : name;
 }
 
+function labelKey(value) {
+    return value.toLowerCase().replace(/[™®]/g, '').replace(/[:/_\s-]+/g, ' ').trim();
+}
+
 function printerBrand(spool) {
     const vendor = manufacturer(spool.filament_profile_vendor);
     // A Fiberon preset identifies the product brand within Polymaker's catalogue.
@@ -100,9 +117,13 @@ function printerBrand(spool) {
     if (vendor) return vendor;
     for (const field of [spool.filament_name, spool.sub_brand, spool.filament_profile_name]) {
         if (typeof field !== 'string') continue;
-        const name = field.trim().toLowerCase().replace(/[™®:/_-]+/g, ' ');
-        for (const [key, brand] of BRAND_LOGOS) {
-            if (name === key || name.startsWith(key + ' ')) return brand.name;
+        // Resolve the longest brand prefix first, e.g. "Prusa" versus "Prusa Research".
+        let key = labelKey(field);
+        if (/^(generic\b|carbon fib(?:er|re)\b)/.test(key)) continue;
+        while (key) {
+            const brand = BRAND_LOGOS.get(key);
+            if (brand) return brand.name;
+            key = key.substring(0, key.lastIndexOf(' '));
         }
     }
     return '';
@@ -116,11 +137,18 @@ function brandBadge(vendor) {
     const name = manufacturer(vendor);
     if (!name) return '';
     const text = escapeHtml(name);
-    const logo = BRAND_LOGOS.get(name.toLowerCase());
+    const logo = BRAND_LOGOS.get(labelKey(name));
     if (!logo) return `<span class="brand-badge brand-text" title="${text}">${text}</span>`;
-    const image = `<img src="/static/brands/${logo.file}" alt="${logo.symbol ? '' : text}">`;
-    return `<span class="brand-badge brand-logo${logo.dark ? ' brand-dark' : ''}">${image}${logo.symbol ? text : ''}</span>`;
+    const image = `<img src="/static/brands/${escapeHtml(logo.file)}" alt="${logo.symbol ? '' : text}">`;
+    return `<span class="brand-badge brand-logo" title="${text}">${image}${logo.symbol ? text : ''}</span>`;
 }
+
+document.addEventListener('error', event => {
+    const badge = event.target.closest?.('.brand-logo');
+    if (!badge) return;
+    badge.className = 'brand-badge brand-text';
+    badge.textContent = badge.title;
+}, true);
 
 function mismatchedExternal(spool) {
     const live = statusData.external_spool;
@@ -277,19 +305,9 @@ function syncMessage(text, duration = 0) {
     if (duration) messageTimer = setTimeout(() => { message.textContent = ''; }, duration);
 }
 
-function reportAge(seconds) {
-    if (seconds < 60) return seconds + 's';
-    if (seconds < 3600) return Math.floor(seconds / 60) + 'm';
-    if (seconds < 86400) return Math.floor(seconds / 3600) + 'h';
-    return Math.floor(seconds / 86400) + 'd';
-}
-
 function updateSyncControls() {
     const elapsed = Math.max(0, Math.floor((Date.now() - syncObservedAt) / 1000));
-    const { age_seconds, retry_after, supported, pending, state } = syncStatus;
-    const age = document.getElementById('report-age');
-    age.textContent = Number.isFinite(age_seconds) ? 'Updated ' + reportAge(age_seconds + elapsed) + ' ago'
-        : state === 'test' ? 'Sample data' : supported ? 'No report yet' : '';
+    const { retry_after, supported, pending } = syncStatus;
 
     if (awaitingAms?.deadline && Date.now() >= awaitingAms.deadline) {
         // Allow another attempt, but still acknowledge a late report on the next poll.
@@ -373,8 +391,6 @@ function renderPrinterStatus(live) {
     document.getElementById('status-dot').className = 'status-dot ' + syncStatus.state;
     const label = document.getElementById('status-label');
     if (label.textContent !== SYNC_LABELS[syncStatus.state]) label.textContent = SYNC_LABELS[syncStatus.state];
-    document.getElementById('report-age').title = syncStatus.last_report_at
-        ? 'Last printer report: ' + timestampLabel(syncStatus.last_report_at) : '';
     updateSyncControls();
     renderAMS(spoolsData);
     renderInventory(spoolsData);
@@ -435,7 +451,9 @@ function mergePrinterSettings(spool, live) {
     const result = { ...spool, calibration_profile_name: live.calibration_profile_name ?? null };
     result.reported_color_hex = live.color_hex ?? spool.reported_color_hex;
     result.color_hex = spool.manual_color_hex || result.reported_color_hex;
-    for (const key of ['material_type', 'filament_name', 'sub_brand', 'filament_profile_id',
+    result.reported_material_type = live.material_type ?? spool.reported_material_type;
+    result.material_type = spool.manual_material_type || result.reported_material_type;
+    for (const key of ['filament_name', 'sub_brand', 'filament_profile_id',
         'filament_profile_name', 'filament_profile_vendor', 'calibration_index',
         'nozzle_temp_min', 'nozzle_temp_max', 'bed_temp', 'diameter', 'drying_temp', 'drying_time']) {
         if (Object.hasOwn(live, key)) result[key] = live[key];
@@ -901,6 +919,15 @@ function renderSpoolInfo(spool) {
     if (autoBrand) {
         const automatic = printerBrand(spool);
         autoBrand.textContent = automatic ? `Automatic (${automatic})` : 'Automatic (unknown)';
+        autoBrand.dataset.vendor = automatic;
+        updateBrandPreview();
+    }
+    const autoMaterial = document.querySelector('#edit-material option[value=""]');
+    if (autoMaterial) {
+        autoMaterial.dataset.reported = spool.reported_material_type || '';
+        autoMaterial.textContent = `Automatic (${spool.reported_material_type || 'unknown'})`;
+        document.getElementById('printer-material').textContent = spool.reported_material_type || 'Not reported';
+        updateMaterialPreview();
     }
     const hex = document.getElementById('edit-color-hex');
     if (hex) {
@@ -918,44 +945,112 @@ function renderSpoolInfo(spool) {
     }
 }
 
-function setupBrandEditor(spool) {
+function updateBrandPreview() {
     const select = document.getElementById('edit-manufacturer');
-    const filter = document.getElementById('brand-filter');
-    const other = document.getElementById('edit-other-brand');
-    const options = document.getElementById('brand-options').content;
-    const group = select.querySelector('optgroup');
-    group.append(options.cloneNode(true));
-    select.value = spool.manual_manufacturer || '';
-    if (select.selectedIndex === -1) {
-        select.value = 'Other';
-        other.value = spool.manual_manufacturer;
-    }
-    other.hidden = select.value !== 'Other';
+    const preview = document.getElementById('brand-preview');
+    const name = select.value === 'Other' ? document.getElementById('edit-other-brand').value.trim()
+        : select.value || select.options[0].dataset.vendor || '';
+    if (preview.dataset.vendor === name) return;
+    preview.dataset.vendor = name;
+    preview.innerHTML = brandBadge(name);
+}
 
-    function filterBrands() {
-        const query = filter.value.trim().toLowerCase();
+function catalogKey(value) {
+    return value.toLowerCase().normalize('NFD').replace(/[^\p{L}\p{N}+]/gu, '');
+}
+
+function setupCatalogEditor(kind, names, current) {
+    const select = document.getElementById(kind === 'brand' ? 'edit-manufacturer' : 'edit-material');
+    const filter = document.getElementById(kind + '-filter');
+    const other = document.getElementById('edit-other-' + kind);
+    const count = document.getElementById(kind + '-match-count');
+    const group = select.querySelector('optgroup');
+    const label = group.label;
+    const options = names.map(name => {
+        const aliases = kind === 'brand' && (BRAND_LOGOS.get(labelKey(name))?.aliases || BRAND_SEARCH_NAMES.get(name));
+        return { name, keys: [name, ...(aliases || [])].map(catalogKey) };
+    });
+    function filterOptions() {
+        const query = catalogKey(filter.value);
         const selected = select.value;
-        const matches = Array.from(options.children).filter(option => option.value.toLowerCase().includes(query));
-        const choices = matches.map(option => option.cloneNode(true));
+        const matches = options.filter(item => item.keys.some(key => key.includes(query)));
+        const choices = matches.map(item => new Option(item.name, item.name));
         // Filtering should never change the saved selection on its own.
-        if (selected && selected !== 'Other' && !matches.some(option => option.value === selected)) {
+        if (selected && selected !== 'Other' && !matches.some(item => item.name === selected)) {
             choices.unshift(new Option(selected, selected));
         }
         group.replaceChildren(...choices);
-        group.label = query ? `Matches (${matches.length})` : 'Brands';
+        group.label = query ? `Matches (${matches.length})` : label;
         select.value = selected;
-        document.getElementById('brand-match-count').textContent = query
-            ? (matches.length ? matches.length + ' found' : 'No match · Choose Other') : '';
+        count.textContent = query ? (matches.length ? matches.length + ' found' : 'No match · Choose Other') : '';
     }
-    filter.addEventListener('input', filterBrands);
+    filterOptions();
+    select.value = current || '';
+    if (select.selectedIndex === -1) {
+        select.value = 'Other';
+        other.value = current;
+    }
+    if (kind === 'material' && current === 'Other') other.value = current;
+    other.hidden = select.value !== 'Other';
+    filter.addEventListener('input', filterOptions);
+    if (kind === 'brand') other.addEventListener('input', updateBrandPreview);
     select.addEventListener('change', () => {
         other.hidden = select.value !== 'Other';
         if (filter.value) {
             filter.value = '';
-            filterBrands();
+            filterOptions();
         }
+        if (kind === 'brand') updateBrandPreview();
         if (!other.hidden) other.focus();
     });
+}
+
+function combineMaterial(base, variant) {
+    if (!base || !variant) return base;
+    const code = /^(CF|GF|ESD|FR|HF)\d*$/i.test(variant);
+    const suffix = code ? variant.toUpperCase()
+        : FILAMENT_VARIANTS.find(name => name.toLowerCase() === variant.toLowerCase()) || variant;
+    const key = labelKey(base);
+    const detail = labelKey(suffix);
+    if (key === detail || key.endsWith(' ' + detail) || (suffix === '+' && key.endsWith('+'))) return base;
+    const separator = /^[-+]/.test(suffix) ? '' : code ? '-' : ' ';
+    return base + separator + suffix;
+}
+
+function updateMaterialPreview() {
+    const select = document.getElementById('edit-material');
+    const variant = document.getElementById('edit-material-variant');
+    const base = select.value === 'Other' ? document.getElementById('edit-other-material').value.trim()
+        : select.value || select.options[0].dataset.reported;
+    const suffix = variant.value.trim();
+    const material = combineMaterial(base, suffix);
+    variant.setCustomValidity(suffix && !base ? 'Choose a filament type first.'
+        : material?.length > 80 ? 'Keep the full filament type within 80 characters.' : '');
+    document.getElementById('material-preview').textContent = suffix && material ? material : '';
+    return select.value || suffix ? material : null;
+}
+
+function setupMaterialEditor(current) {
+    const variant = document.getElementById('edit-material-variant');
+    document.getElementById('material-variants').replaceChildren(...FILAMENT_VARIANTS.map(name => new Option(name, name)));
+    // Split only combinations that round-trip exactly. A custom name may contain spaces or dashes.
+    if (current && !FILAMENT_BASES.includes(current)) {
+        for (const base of FILAMENT_BASES) {
+            if (!current.startsWith(base)) continue;
+            const suffix = current.slice(base.length).replace(/^[ -]/, '');
+            if (!FILAMENT_VARIANTS.includes(suffix) || combineMaterial(base, suffix) !== current) continue;
+            current = base;
+            variant.value = suffix;
+            break;
+        }
+    }
+    setupCatalogEditor('material', FILAMENT_MATERIALS, current);
+    document.getElementById('edit-material').addEventListener('change', () => {
+        variant.value = '';
+        updateMaterialPreview();
+    });
+    variant.addEventListener('input', updateMaterialPreview);
+    document.getElementById('edit-other-material').addEventListener('input', updateMaterialPreview);
 }
 
 function setupColorEditor(spool) {
@@ -995,7 +1090,10 @@ function renderModal(spool) {
             <input type="text" id="edit-name" value="${escapeHtml(spool.custom_name || '')}" placeholder="Give this spool a name...">
         </div>
         <div class="editable-field">
-            <label for="edit-manufacturer">Spool brand</label>
+            <div class="brand-heading">
+                <label for="edit-manufacturer">Spool brand</label>
+                <span id="brand-preview" aria-hidden="true"></span>
+            </div>
             <div class="brand-controls">
                 <input type="search" id="brand-filter" aria-label="Filter brands" placeholder="Filter brands" autocomplete="off">
                 <select id="edit-manufacturer">
@@ -1006,6 +1104,28 @@ function renderModal(spool) {
             </div>
             <span class="field-hint" id="brand-match-count" role="status"></span>
             <input type="text" id="edit-other-brand" aria-label="Other brand name" maxlength="80" placeholder="Brand name (optional)" hidden>
+        </div>
+        <div class="editable-field">
+            <label for="edit-material">Filament type</label>
+            <div class="brand-controls">
+                <input type="search" id="material-filter" aria-label="Filter filament types" placeholder="Filter types" autocomplete="off">
+                <select id="edit-material">
+                    <option value="">Automatic</option>
+                    <option value="Other">Other</option>
+                    <optgroup label="Filament types"></optgroup>
+                </select>
+            </div>
+            <span class="field-hint" id="material-match-count" role="status"></span>
+            <input type="text" id="edit-other-material" aria-label="Other filament type" maxlength="80"
+                   placeholder="Enter filament type" required pattern=".*\\S.*" hidden>
+            <div class="variant-controls">
+                <label for="edit-material-variant">Variant (optional)</label>
+                <input type="text" id="edit-material-variant" list="material-variants" maxlength="80"
+                       placeholder="Silk, CF, High Speed…" autocomplete="off">
+                <datalist id="material-variants"></datalist>
+            </div>
+            <span class="field-hint" id="material-preview" role="status"></span>
+            <span class="field-hint">Printer material · <span id="printer-material"></span>. Changes apply in Tracker only.</span>
         </div>
         <div class="editable-field">
             <label for="edit-color-hex">Filament color</label>
@@ -1092,7 +1212,9 @@ function renderModal(spool) {
     }
     document.getElementById('modal-delete-btn').addEventListener('click', () => deleteSpool(spool.tray_uuid));
 
-    setupBrandEditor(spool);
+    const brands = Array.from(document.getElementById('brand-options').content.children, option => option.value);
+    setupCatalogEditor('brand', brands, spool.manual_manufacturer);
+    setupMaterialEditor(spool.manual_material_type);
     setupColorEditor(spool);
     renderSpoolInfo(withPrinterSettings(spool));
     renderUsageHistory(spool);
@@ -1120,12 +1242,17 @@ async function saveSpool(spool) {
     const name = document.getElementById('edit-name').value;
     const brand = document.getElementById('edit-manufacturer').value;
     const selectedBrand = brand === 'Other' ? document.getElementById('edit-other-brand').value.trim() || 'Other' : brand || null;
+    if (document.getElementById('edit-material').value === 'Other'
+        && !document.getElementById('edit-other-material').reportValidity()) return;
+    const material = updateMaterialPreview();
+    if (!document.getElementById('edit-material-variant').reportValidity()) return;
     const hex = document.getElementById('edit-color-hex');
     if (!hex.reportValidity()) return;
     const color = hex.value.replace(/^#/, '').toUpperCase() || null;
     const notes = document.getElementById('edit-notes').value;
     if (name !== (spool.custom_name || '')) payload.custom_name = name;
     if (selectedBrand !== (spool.manual_manufacturer ?? null)) payload.manual_manufacturer = selectedBrand;
+    if (material !== (spool.manual_material_type ?? null)) payload.manual_material_type = material;
     if (color !== (spool.manual_color_hex ?? null)) payload.manual_color_hex = color;
     if (notes !== (spool.notes || '')) payload.notes = notes;
     for (const [id, key, previous, empty] of [

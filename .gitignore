@@ -22,3 +22,6 @@ filament_tracker_test.db
 .DS_Store
 *.swp
 *.swo
+
+# Installed from the pinned 3D Filament Profiles archive
+static/brands/marks/

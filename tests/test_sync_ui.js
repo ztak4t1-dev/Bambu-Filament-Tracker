@@ -44,7 +44,9 @@ test('loss of telemetry hides In Use, humidity and progress while keeping invent
     const { ui, byId, sync, spool } = dashboard();
     await ui.loadAll();
     assert.equal(ui.spoolInUse(spool), true);
-    assert.match(byId('report-age').title, /Last printer report/);
+    assert.equal(byId('status-label').textContent, 'Connected');
+    assert.doesNotMatch(readFileSync(join(__dirname, '../templates/index.html'), 'utf8'), /report-age/);
+    assert.doesNotMatch(source, /report-age|Last printer report|Updated .* ago/);
     assert.ok(byId('ams-env').innerHTML);
     assert.equal(byId('print-info').style.display, 'flex');
     for (const state of ['stale', 'reconnecting', 'waiting', 'disconnected']) {

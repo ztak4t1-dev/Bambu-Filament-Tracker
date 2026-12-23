@@ -177,6 +177,7 @@ class FilamentTracker:
                 "ams_baseline_at": "TEXT",
                 "ams_used_mg": "INTEGER NOT NULL DEFAULT 0",
                 "manual_manufacturer": "TEXT",
+                "manual_material_type": "TEXT",
                 "manual_color_hex": "TEXT",
                 "filament_profile_id": "TEXT",
                 "pressure_advance_k": "REAL",
@@ -707,7 +708,7 @@ class FilamentTracker:
                         self._active_alerts.append({
                             "tray_uuid": r["tray_uuid"],
                             "source": r["source"],
-                            "material": r["material_type"],
+                            "material": level["material_type"],
                             "color": level["color_hex"],
                             "remaining_grams": level['remaining_grams'],
                             "spool_weight": level['spool_weight'],
@@ -1015,13 +1016,15 @@ class FilamentTracker:
             if not isinstance(data, dict):
                 return jsonify({"error": "Expected a JSON object"}), 400
             updates = {key: data[key] for key in ('custom_name', 'notes', 'weight_offset') if key in data}
-            if 'manual_manufacturer' in data:
-                name = data['manual_manufacturer']
+            for key, label in (('manual_manufacturer', 'Manufacturer'), ('manual_material_type', 'Material type')):
+                if key not in data:
+                    continue
+                name = data[key]
                 if isinstance(name, str):
                     name = name.strip() or None
                 if name is not None and (not isinstance(name, str) or len(name) > 80 or not name.isprintable()):
-                    return jsonify({"error": "Manufacturer must be printable text of at most 80 characters"}), 400
-                updates['manual_manufacturer'] = name
+                    return jsonify({"error": f"{label} must be printable text of at most 80 characters"}), 400
+                updates[key] = name
             if 'manual_color_hex' in data:
                 color = data['manual_color_hex']
                 if isinstance(color, str):
@@ -1247,11 +1250,10 @@ class FilamentTracker:
         d.pop('external_weight_default', None)
         mounted = d['is_active'] and (d['source'] == 'ams' or self._external_matches(row))
         self._add_profile_labels(d, mounted)
+        # Apply display overrides only after matching on the printer's original material and color.
         for key in ('material_type', 'color_hex'):
-            d[key] = d[key] or None
-        # Spool matching uses the original printer color in SQLite, even after a manual edit.
-        d['reported_color_hex'] = d['color_hex']
-        d['color_hex'] = d['manual_color_hex'] or d['reported_color_hex']
+            d['reported_' + key] = d[key] or None
+            d[key] = d['manual_' + key] or d['reported_' + key]
         d['reported_spool_weight'] = d['spool_weight'] or None
         d['reported_remain_percent'] = d['remain_percent']
         weight = d['manual_spool_weight'] if d['manual_spool_weight'] is not None else d['reported_spool_weight']

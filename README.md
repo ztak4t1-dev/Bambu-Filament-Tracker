@@ -15,9 +15,10 @@ Track the filament in your Bambu Lab AMS and on the X1 Carbon's external holder 
 
 ## What's new in this fork
 
-- **Printer sync.** The header shows when Tracker last heard from the printer. Select **Resync** to request a new report. Tracker also checks for stalled updates in the background, even when the dashboard is closed.
+- **Printer sync.** The header shows the printer connection status. Select **Resync** to request a new report. Tracker also checks for stalled updates in the background, even when the dashboard is closed.
 - **External rolls in the inventory.** The X1 Carbon's external holder has its own card alongside the AMS slots. **Change external spool** records a fresh roll or remounts a previously stored one, preserving each roll's usage and mount history even when two rolls share a color and material.
-- **Spool colors and brands.** Open an AMS or external roll, pick a color or enter a hex code such as `#FF8800`, then select **Save Changes**. The override stays with that roll in Tracker. **Use printer color** restores automatic updates. Under **Spool brand**, filter the manufacturer list or select **Other** and optionally enter a name. **Automatic** follows the printer preset.
+- **Spool colors and brands.** Open an AMS or external roll, pick a color or enter a hex code such as `#FF8800`, then select **Save Changes**. The override stays with that roll in Tracker. **Use printer color** restores automatic updates. Under **Spool brand**, filter the manufacturer list or select **Other** and optionally enter a name. A label preview shows the monochrome logo where available, with the brand name as a fallback. **Automatic** follows the printer preset.
+- **Filament type.** Filter materials and select an optional variant, such as PLA with Silk or PETG with GF. Choose **Other** to enter a custom type. The display name stays on that spool without changing the printer preset or roll matching. To follow the printer again, select **Automatic**, leave **Variant** blank and save. The [material and variant names](https://3dfilamentprofiles.com/materials) are independent suggestions. The list includes common preset shortcuts.
 - **Printer presets.** Both feeds show the material, filament preset and nozzle temperature limits. Spool details show the color reported by the printer and the selected flow dynamics calibration profile when available.
 - **AMS humidity.** The dashboard header shows first-generation AMS humidity on Bambu Studio's five levels, from A (driest) to E (most humid). Temperature is hidden for this model.
 - **Compact layout.** Spool rings show the remaining percentage or a question mark when it is unknown. Transparent Bambu Studio equipment icons distinguish the feeds. The inventory adapts to narrow screens, and long print names leave room for print progress. The browser tab uses the same spool-ring icon as the header.
@@ -52,7 +53,7 @@ When a print fails or is canceled, Tracker saves the last usable progress readin
 
 If the printer omits the print name or task ID at startup, Tracker requests a fresh status report. After a stop it checks cloud history promptly and retries while the cloud catches up. Even when both identifiers are missing, Tracker can match a single feed by the observed start and stop times if only one cloud plan fits and no other local attempt could claim that plan. Each attempt uses its own planned weight. A conflicting task ID or two plausible matches leaves the job pending.
 
-Some reprints started on the printer have no separate cloud entry. Tracker waits at least two minutes after a cancellation for the current plan. If no new task ID appears, it can use the preceding completed or canceled plate's planned weight for a single untagged AMS roll. The reprint must start in the same slot 30 seconds to six hours after that plate ended. A different print name or model filename, a roll change, a different intervening print, skipped objects or multiple feeds block reuse.
+Some reprints started on the printer have no separate cloud entry. Tracker waits at least two minutes after a cancellation for the current plan. If no new task ID appears, it can use the preceding completed or canceled plate's planned weight for a single untagged AMS roll. The reprint must start in the same slot at least 30 seconds after that plate ended. There is no upper time limit while the same roll stays in place. A different print name or model filename, a roll change, a different intervening print, skipped objects or multiple feeds block reuse.
 
 If the printer omits the name and the filename is generic or missing, Tracker checks that the same roll was recorded in that slot during the previous plate. **Estimated from previous print** in **Usage History** shows the plan and the amount calculated from the last reported progress. Consecutive retries each count once. A different unnamed model on the same roll can look like a retry. Use **Edit usage** to correct the grams. If the earlier roll is unknown, **Use previous plan** still requires confirmation.
 
@@ -121,6 +122,9 @@ cd Bambu-Filament-Tracker
 
 # Install dependencies
 pip3 install -r requirements.txt
+
+# Install the additional brand artwork locally (already included in the Docker image)
+python3 tools/install_brand_logos.py
 
 # Create your config
 mkdir -p config
@@ -280,6 +284,8 @@ FilamentTracker/
 │   └── index.html            # Web UI template
 ├── static/
 │   ├── app.js                # Frontend JavaScript
+│   ├── brand-catalog.js      # Logo selection and alternative brand spellings
+│   ├── material-catalog.js   # Materials, variants and preset shortcuts
 │   └── style.css             # Dark theme stylesheet
 ├── filament_tracker.db       # SQLite database (created at runtime, NOT in repo)
 └── README.md

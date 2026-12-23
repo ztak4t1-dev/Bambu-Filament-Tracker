@@ -438,7 +438,7 @@ def _repeat_plan(conn, job, plans, conflicts):
             continue
         if task['repeat_before'] and task['repeat_before'] <= job['ended_at']:
             continue
-        if not 30 <= _seconds(job['first_feed'], finished) <= 6 * 3600:
+        if _seconds(job['first_feed'], finished) < 30:
             continue
         choices.append((task, started, finished))
     if len(choices) != 1:

@@ -127,11 +127,32 @@ class CancelRecoveryTests(unittest.TestCase):
         self.assertEqual(960, self.detail()["remaining_grams"])
         self.assertEqual("manual", self.detail()["print_usage"][0]["usage_kind"])
 
+    def test_unnamed_retries_days_apart_use_same_roll_once_per_attempt(self):
+        previous = self.previous_attempt()
+        for start, percent, grams in [(86400, 25, 20), (30 * 86400, 30, 24)]:
+            self.cancel(start, percent)
+            self.at(start + 719)
+            self.assertEqual(0, self.sync_history(previous))
+            self.at(start + 720)
+            self.assertEqual(1, self.sync_history(previous))
+            self.assertEqual(0, self.sync_history(previous))
+            row = self.detail()["print_usage"][0]
+            self.assertTrue(row["inferred_from_roll"])
+            self.assertEqual((80, grams), (row["plan_grams"], row["estimated_grams"]))
+        self.assertEqual(948, self.detail()["remaining_grams"])
+
+    def test_retry_must_still_start_at_least_30_seconds_after_previous_end(self):
+        previous = self.previous_attempt()
+        self.cancel(749, 25)  # The cloud recorded the previous stop at 720.
+        self.at(1500)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(992, self.detail()["remaining_grams"])
+
     def test_intervening_local_print_prevents_falling_back_to_an_older_plan(self):
         previous = self.previous_attempt()
         self.cancel(900, 25, name="Different model")
-        self.cancel(1680, 30)
-        self.at(2430)
+        self.cancel(2 * 86400, 30)
+        self.at(2 * 86400 + 750)
         self.assertEqual(0, self.sync_history(previous))
         self.assertEqual(992, self.detail()["remaining_grams"])
         for row in self.detail()["print_usage"][:2]:
@@ -300,12 +321,12 @@ class CancelRecoveryTests(unittest.TestCase):
 
     def test_roll_replacement_between_attempts_blocks_plan_reuse(self):
         previous = self.previous_attempt()
-        for second, material in [(750, "PLA"), (810, "ABS")]:
+        for second, material in [(86400, "PLA"), (2 * 86400, "ABS")]:
             self.at(second)
             self.tracker.update_ams_data({"ams": [{"id": "0", "tray": [
                 {"id": "1", "tray_type": material, "tray_color": "FFFFFFFF"}]}]})
-        self.cancel(900, 25)
-        self.at(1650)
+        self.cancel(3 * 86400, 25)
+        self.at(3 * 86400 + 750)
         self.assertEqual(0, self.sync_history(previous))
         self.assertEqual(992, self.detail()["remaining_grams"])
         self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))

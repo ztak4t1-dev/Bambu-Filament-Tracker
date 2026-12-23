@@ -1,3 +1,9 @@
+FROM --platform=$BUILDPLATFORM python:3.12-slim AS artwork
+WORKDIR /app
+COPY tools/install_brand_logos.py tools/
+COPY static/brand-catalog.js static/
+RUN python tools/install_brand_logos.py
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -8,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt requests
 COPY bambu_mqtt.py filament_tracker.py filament_brands.py filament_profiles.py filament_calibrations.py spool_print_usage.py cloud_print_usage.py get_credentials.py ./
 COPY templates/ templates/
 COPY static/ static/
+COPY --from=artwork /app/static/brands/marks/ static/brands/marks/
 COPY config.example.py LICENSE ./
 
 RUN useradd -m -u 1000 app
