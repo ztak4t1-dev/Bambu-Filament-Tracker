@@ -54,6 +54,16 @@ test('the live header keeps progress for a running print without a name', () => 
     assert.equal(elements['print-job-name'].textContent, 'Printing');
     assert.equal(elements['print-percent'].textContent, '19%');
     assert.equal(elements['print-bar-fill'].style.width, '19%');
+    Object.assign(status, { gcode_state: 'PAUSE', progress: 0 });
+    ui.setPrinterStatus({ state: 'connected' });
+    assert.equal(elements['print-info'].style.display, 'flex');
+    assert.equal(elements['print-job-name'].textContent, 'Paused');
+    assert.equal(elements['print-percent'].textContent, '0%');
+    assert.equal(elements['print-bar-fill'].style.width, '0%');
+    Object.assign(status, { job_name: 'Plate <1>', progress: 30 });
+    ui.setPrinterStatus({ state: 'connected' });
+    assert.equal(elements['print-job-name'].textContent, 'Paused · Plate <1>');
+    assert.equal(elements['print-percent'].textContent, '30%');
     ui.setPrinterStatus({ state: 'stale' });
     assert.equal(elements['print-info'].style.display, 'none');
     status.gcode_state = 'FAILED';
@@ -154,6 +164,47 @@ test('a stopped print with a connection gap allows both roll confirmation and a 
     await ui.postPrintUsage('roll', row, 9);
     assert.equal(posts[1].url, '/api/spools/roll/print-usage/11');
     assert.deepEqual(posts[1].body, { timestamp: row.timestamp, grams: 9, expected_grams: null });
+});
+
+test('previous plan requires confirmation and submits the original plan identity, not a manual amount', async () => {
+    const { ui, elements, buttons, posts } = dashboard();
+    const plan = { started_at: '2026-12-22T10:00:00Z', grams: 120, used_grams: 24, title: 'Previous <plate>' };
+    const row = { ...stopped, job_name: null, usage_kind: null, progress: 20, estimated_grams: null,
+        estimate_debited: null, repeat_plan: plan };
+    const spool = { tray_uuid: 'roll', print_usage: [row] };
+    const table = elements['usage-rows'];
+    for (const fields of [{ open: 1 }, { can_adjust: false }, { estimated_grams: 0 },
+        { repeat_plan: null }, { progress: 0 }]) {
+        ui.renderUsageHistory({ ...spool, print_usage: [{ ...row, ...fields }] });
+        assert.doesNotMatch(table.innerHTML, /Use previous plan/);
+    }
+    ui.renderUsageHistory(spool);
+    assert.match(table.innerHTML, /Use previous plan for print #11[\s\S]*Set usage for print #11/);
+    assert.doesNotMatch(table.innerHTML, /<plate>/);
+    let dialog;
+    ui.confirm = prompt => { dialog = prompt; return false; };
+    buttons[0].onclick();
+    assert.match(dialog, /Print #11.*Untitled/);
+    assert.match(dialog, /Previous <plate>/);
+    assert.match(dialog, /120 g × 20% = 24 g/);
+    assert.match(dialog, /decrease by 24 g/);
+    assert.equal(posts.length, 0);
+    ui.confirm = () => true;
+    ui.fetchJSON = async () => ({ ...spool, print_usage: [
+        { ...row, usage_kind: 'repeat', plan_grams: 120, estimated_grams: 24, estimate_debited: 1 },
+    ] });
+    buttons[0].onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(posts.length, 1);
+    const [request] = posts;
+    assert.equal(request.url, '/api/spools/roll/print-usage/11/confirm-plan');
+    assert.equal(request.method, 'POST');
+    assert.equal(request.headers['X-API-Key'], 'example');
+    assert.deepEqual(request.body, { timestamp: row.timestamp, plan_started_at: plan.started_at, plan_grams: 120 });
+    assert.match(table.innerHTML, /Reprint estimate · 24 g.*Plan · 120 g/);
+    assert.match(table.innerHTML, /Edit usage for print #11/);
+    assert.doesNotMatch(table.innerHTML, /Use previous plan/);
+    assert.match(elements['usage-feedback'].textContent, /Saved 24 g for print #11/);
 });
 
 test('a background estimate refresh never overwrites an edit started during the request', async () => {

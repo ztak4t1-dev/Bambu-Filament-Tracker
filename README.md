@@ -52,7 +52,9 @@ When a print fails or is canceled, Tracker saves the last usable progress readin
 
 If the printer omits the print name or task ID at startup, Tracker requests a fresh status report. After a stop it checks cloud history promptly and retries while the cloud catches up. Even when both identifiers are missing, Tracker can match a single feed by the observed start and stop times if only one cloud plan fits and no other local attempt could claim that plan. Each attempt uses its own planned weight. A conflicting task ID or two plausible matches leaves the job pending.
 
-If the connection dropped during an interrupted print, **Usage History** can offer **Confirm same roll** after the stop as well. Confirm only when the same physical roll stayed in the slot. This triggers a fresh history check. A manual correction always takes priority over a later cloud estimate.
+Reprints started on the printer may have no separate cloud entry. Tracker waits at least two minutes for the new entry. For an untagged AMS roll it can use the most recent canceled plate's plan if the title and slot match, the same roll stayed mounted, no other launch intervened, the reprint started 30 seconds to six hours later, and no separate task ID was reported. **Reprint estimate** shows the grams used and the original plan. If the printer also omitted the title, select **Use previous plan** only when the suggested plate is correct. Skipped objects, conflicting plans and multiple feeds block this fallback.
+
+If the connection dropped during a print, **Usage History** can offer **Confirm same roll** while paused or after the stop as well. Confirm only when the same physical roll stayed in the slot. A manual correction always takes priority over a later cloud estimate.
 
 Open the roll's **Usage History** to check the result. For an eligible untagged roll, choose **Edit usage** to correct the estimate or **Set usage** to record a missing amount. Enter the total grams used by that print on that roll. Tracker applies only the difference and preserves later prints. A new weighing supersedes older usage. Tracker skips automatic partial deductions for ambiguous or multi-roll jobs, missing plans, unconfirmed gaps and missing progress. Older records without progress can be corrected manually.
 
@@ -217,7 +219,8 @@ The config file format is the same in both projects, so you can copy `config.py`
 | GET | `/api/spools/<id>` | Spool detail with usage history |
 | GET | `/api/spools/<id>/history` | Usage history for a spool |
 | POST | `/api/spools/<id>/print-usage/<job_id>` | Replace this print's usage with `grams`. Include the row's `timestamp` and current `estimated_grams` as `expected_grams` (null if unset). |
-| POST | `/api/spools/<id>/print-usage/<job_id>/confirm-roll` | Confirm an untagged AMS roll across a connection gap during a running print. Include the row's `timestamp`. |
+| POST | `/api/spools/<id>/print-usage/<job_id>/confirm-roll` | Confirm an untagged AMS roll across a connection gap during a running, paused or interrupted print. Include the row's `timestamp`. |
+| POST | `/api/spools/<id>/print-usage/<job_id>/confirm-plan` | Confirm a suggested reprint using the row's `timestamp` and the suggestion's `plan_started_at` and `plan_grams`. |
 | PATCH | `/api/spools/<id>` | Update spool metadata and weight settings. Use `remaining_grams` for a weighed non-RFID AMS spool. |
 | DELETE | `/api/spools/<id>` | Delete a spool and its history |
 | GET | `/api/status` | Broker connection and printer state. See `sync.state`, `sync.last_report_at` and `sync.last_ams_at` for freshness. |

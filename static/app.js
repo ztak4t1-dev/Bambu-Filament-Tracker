@@ -381,10 +381,12 @@ function renderPrinterStatus(live) {
     refreshOpenSpool(spoolsData);
 
     const printInfo = document.getElementById('print-info');
-    if (live && status.gcode_state === 'RUNNING') {
+    const paused = status.gcode_state === 'PAUSE';
+    if (live && (status.gcode_state === 'RUNNING' || paused)) {
         printInfo.style.display = 'flex';
         const name = typeof status.job_name === 'string' && status.job_name.trim();
-        document.getElementById('print-job-name').textContent = name || 'Printing';
+        document.getElementById('print-job-name').textContent = paused
+            ? (name ? 'Paused · ' + name : 'Paused') : name || 'Printing';
         const percent = Number(status.progress ?? NaN);
         const valid = percent >= 0 && percent <= 100;
         document.getElementById('print-percent').textContent = valid ? percent + '%' : '—';
@@ -1176,13 +1178,17 @@ async function saveSpool(spool) {
 function printUsageEvent(row) {
     const terminal = { FAILED: 'Failed', CANCELED: 'Canceled', CANCELLED: 'Canceled', FINISH: 'Finished' };
     const state = row.open ? 'In progress' : terminal[row.terminal_state] ||
-        (row.usage_kind === 'partial' ? 'Interrupted' : 'Feed used');
+        (['partial', 'repeat'].includes(row.usage_kind) ? 'Interrupted' : 'Feed used');
     const progress = row.terminal_state !== 'FINISH' && Number.isFinite(row.progress) ? ' · ' + row.progress + '%' : '';
     const lines = [state + progress];
     if (Number.isFinite(row.estimated_grams)) {
-        const kind = row.usage_kind === 'manual' ? 'Corrected'
+        const kind = row.usage_kind === 'repeat' ? 'Reprint estimate'
+            : row.usage_kind === 'manual' ? 'Corrected'
             : row.usage_kind === 'partial' ? 'Partial estimate' : 'Print estimate';
         lines.push(kind + ' · ' + row.estimated_grams + ' g');
+        if (row.usage_kind === 'repeat' && Number.isFinite(row.plan_grams)) {
+            lines.push('Plan · ' + row.plan_grams + ' g');
+        }
     }
     if (!row.open && !row.estimate_debited) {
         const pending = {
@@ -1191,7 +1197,12 @@ function printUsageEvent(row) {
             multiple: 'Multiple feeds · usage per roll unknown',
             progress: 'No reliable progress reading',
         };
-        lines.push(Object.hasOwn(pending, row.usage_pending) ? pending[row.usage_pending] : 'History only');
+        if (row.repeat_plan) {
+            lines.push('Possible reprint · ' + row.repeat_plan.grams + ' g plan');
+            lines.push(row.repeat_plan.title + ' · ' + row.repeat_plan.used_grams + ' g if confirmed');
+        } else {
+            lines.push(Object.hasOwn(pending, row.usage_pending) ? pending[row.usage_pending] : 'History only');
+        }
     }
     if (row.roll_confirmed && !row.can_confirm_roll && !row.estimate_debited) lines.push('Roll confirmed');
     return lines.map(text => '<span>' + escapeHtml(text) + '</span>').join('');
@@ -1209,14 +1220,20 @@ function usagePreview(row, grams) {
     return 'Remaining weight will ' + (difference > 0 ? 'decrease' : 'increase') + ' by ' + Math.abs(difference) + ' g.';
 }
 
-async function postPrintUsage(trayUuid, row, grams, confirmRoll = row.open) {
+async function postPrintUsage(trayUuid, row, grams, confirmation = row.open ? 'roll' : '') {
     const payload = { timestamp: row.timestamp };
-    if (!confirmRoll) {
+    let path = `/api/spools/${encodeURIComponent(trayUuid)}/print-usage/${row.job_id}`;
+    if (confirmation === 'plan') {
+        path += '/confirm-plan';
+        payload.plan_started_at = row.repeat_plan.started_at;
+        payload.plan_grams = row.repeat_plan.grams;
+    } else if (confirmation === 'roll') {
+        path += '/confirm-roll';
+    } else {
         payload.grams = grams;
         payload.expected_grams = row.estimated_grams ?? null;
     }
-    const path = `/api/spools/${encodeURIComponent(trayUuid)}/print-usage/${row.job_id}`;
-    const res = await fetch(path + (confirmRoll ? '/confirm-roll' : ''), {
+    const res = await fetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
         body: JSON.stringify(payload),
@@ -1246,9 +1263,11 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
     const next = document.getElementById('history-next');
     const stillOpen = () => body.isConnected && document.getElementById('modal-overlay').classList.contains('open');
     // A job can finish and receive its estimate while this dialog is open.
-    // Fetch full history only on a relevant change, never over an active edit.
+    // An unconfirmed plan can arrive without changing the balance.
+    const waiting = rows.some(row => row.usage_pending === 'cloud');
     const revision = s => JSON.stringify([s.estimated_used_grams, s.remaining_grams, s.baseline_at, s.is_active,
-        statusData.gcode_state, statusData.progress, trayNow, syncStatus.state]);
+        statusData.gcode_state, statusData.progress, trayNow, syncStatus.state,
+        waiting ? Math.floor(Date.now() / 30000) : null]);
     const openedAt = revision(spool);
     let loading = false;
     refreshUsageHistory = async function reload(current) {
@@ -1270,11 +1289,15 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
         const visible = rows.slice(page * pageSize, (page + 1) * pageSize);
         body.innerHTML = visible.length ? visible.map((r, index) => {
             const action = usageActionLabel(r);
+            const offerPlan = !r.open && r.can_adjust && r.estimated_grams == null && r.repeat_plan?.started_at
+                && Number.isFinite(r.repeat_plan.grams) && Number.isFinite(r.repeat_plan.used_grams)
+                && Number.isFinite(r.progress) && r.progress > 0 && r.progress < 100;
             const job = r.job_id != null ? '#' + r.job_id : '';
             const amount = [quantity(r.remaining_grams, ' g', ''), quantity(r.remain_percent, '%', '')].filter(Boolean);
             return `<tr><td>${escapeHtml(timestampLabel(r.timestamp))}</td>
                 <td>${r.print ? printUsageEvent(r) : 'Reading'}
                     ${r.can_confirm_roll ? `<button type="button" data-index="${index}" data-confirm="roll" aria-label="Confirm same roll for print ${escapeHtml(job)}">Confirm same roll</button>` : ''}
+                    ${offerPlan ? `<button type="button" data-index="${index}" data-confirm="plan" aria-label="Use previous plan for print ${escapeHtml(job)}">Use previous plan</button>` : ''}
                     ${action ? `<button type="button" data-index="${index}" aria-label="${action} for print ${escapeHtml(job)}">${action}</button>` : ''}
                 </td>
                 <td class="${amount.length ? 'usage-remaining' : 'usage-unknown'}">${amount.join('<br>') || '—'}</td>
@@ -1285,7 +1308,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
             button.onclick = () => {
                 if (save.disabled) return;
                 feedback.textContent = '';
-                if (button.dataset.confirm === 'roll') submit(row, button);
+                if (button.dataset.confirm) submit(row, button);
                 else edit(row, button);
             };
         }
@@ -1344,11 +1367,19 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
     }
 
     async function submit(row, button, form) {
-        const grams = form?.querySelector('input').valueAsNumber;
-        const confirmRoll = !form;
-        const prompt = confirmRoll
-            ? 'Only confirm if the same roll stayed in this slot throughout the connection gap. This allows the print estimate to count toward remaining weight.'
-            : `Set total usage from this roll to ${grams} g? ${usagePreview(row, grams)}`;
+        const confirmation = button.dataset.confirm;
+        const plan = confirmation === 'plan' ? row.repeat_plan : null;
+        const grams = plan ? plan.used_grams : form?.querySelector('input').valueAsNumber;
+        let prompt;
+        if (plan) {
+            prompt = `Was this a reprint of “${plan.title || 'Untitled'}” (${timestampLabel(plan.started_at)})?\n`
+                + `Previous plan · ${plan.grams} g × ${row.progress}% = ${grams} g estimated.\n`
+                + usagePreview(row, grams);
+        } else if (confirmation === 'roll') {
+            prompt = 'Only confirm if the same roll stayed in this slot throughout the connection gap. This allows the print estimate to count toward remaining weight.';
+        } else {
+            prompt = `Set total usage from this roll to ${grams} g? ${usagePreview(row, grams)}`;
+        }
         if (!confirm(`Print #${row.job_id} · ${row.job_name || 'Untitled'} · ${timestampLabel(row.timestamp)}\n\n${prompt}`)) return;
         const message = form ? form.querySelector('.usage-result') : feedback;
         lock(true);
@@ -1356,7 +1387,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
         message.textContent = 'Saving…';
         let saved = false;
         try {
-            await postPrintUsage(spool.tray_uuid, row, grams, confirmRoll);
+            await postPrintUsage(spool.tray_uuid, row, grams, confirmation);
             saved = true;
             await loadAll();
             if (!stillOpen()) return;
@@ -1365,7 +1396,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
             // Rebuild only the history and read-only details. Keep any pending spool edits.
             renderSpoolInfo(withPrinterSettings(updated));
             renderUsageHistory(updated, row.job_id);
-            feedback.textContent = confirmRoll ? 'Roll confirmed for print #' + row.job_id + '.'
+            feedback.textContent = confirmation === 'roll' ? 'Roll confirmed for print #' + row.job_id + '.'
                 : `Saved ${grams} g for print #${row.job_id}.`;
         } catch (err) {
             if (!stillOpen()) return;

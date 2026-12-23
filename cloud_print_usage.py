@@ -7,8 +7,9 @@ import math
 import sqlite3
 import threading
 from contextlib import closing
-from itertools import chain
 from urllib.parse import urlencode
+
+from spool_print_usage import utc_timestamp
 
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,25 @@ def external_estimates(hits, serial):
     return (estimate for estimate in print_estimates(hits, serial) if "grams" in estimate)
 
 
+def history_plans(hits, serial):
+    """Bound each possible reprint by the next cloud launch, even an ineligible one."""
+    timeline = [(utc_timestamp(t.get("startTime")), t) for t in hits
+                if isinstance(t, dict) and t.get("deviceId") == serial]
+    ordered = sorted(timeline, key=lambda pair: pair[0] or "")
+    usable = all(start for start, _ in ordered)
+    for index, (start, hit) in enumerate(ordered):
+        stopped = str(hit.get("status")) == "3"
+        for plan in _task_estimates([hit], serial, stopped):
+            # A multicolor, malformed, paused or skipped launch is a barrier,
+            # never a reason to fall back to an older plate with the same name.
+            following = ordered[index + 1][0] if index + 1 < len(ordered) else None
+            unique = (not index or ordered[index - 1][0] != start) and following != start
+            if (usable and unique and stopped and "ams_grams" in plan
+                    and isinstance(plan.get("title"), str) and plan["title"].strip()):
+                plan["repeat_before"] = following
+            yield plan
+
+
 def read_tasks(host, serial, token):
     query = urlencode({"deviceId": serial, "limit": 100})
     with closing(http.client.HTTPSConnection(host, timeout=12)) as connection:
@@ -193,7 +213,6 @@ def start_sync(tracker, mqtt_server, serial, token):
 
     def run():
         retries = 0
-        previous_summary = None
         while not stop.is_set():
             if tracker.usage_refresh.is_set():
                 tracker.usage_refresh.clear()
@@ -203,19 +222,8 @@ def start_sync(tracker, mqtt_server, serial, token):
                 if tracker.has_pending_prints():
                     delay = 300
                     hits = read_tasks(host, serial, token)
-                    plans = sorted(chain(print_estimates(hits, serial), interrupted_estimates(hits, serial)),
-                                   key=lambda task: str(task["finished_at"]))
+                    plans = sorted(history_plans(hits, serial), key=lambda task: str(task["finished_at"]))
                     applied = tracker.apply_print_estimates(plans)
-                    # Diagnose missing or delayed attempts without logging titles,
-                    # device identifiers, task IDs or the raw response.
-                    summary = [(str(t.get('status')), t.get('startTime'), t.get('endTime'), t.get('weight'))
-                               for t in hits[:5] if isinstance(t, dict) and t.get('deviceId') == serial]
-                    if summary != previous_summary:
-                        for state, start, end, weight in summary:
-                            if state.isdecimal() and isinstance(start, str) and _is_weight(weight):
-                                logger.info("Cloud print: state=%s start=%s end=%s plan_g=%s",
-                                            state[:3], start[:25], str(end)[:25], weight)
-                        previous_summary = summary
                     logger.info("Print usage estimates applied: %d (eligible cloud plans: %d, interrupted: %d)",
                                 applied, len(plans), sum(bool(p.get("cancelled")) for p in plans))
                     if retries:

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from cloud_print_usage import interrupted_estimates
+import cloud_print_usage
 from filament_tracker import FilamentTracker
 
 
@@ -32,27 +32,156 @@ class CancelRecoveryTests(unittest.TestCase):
     def detail(self):
         return self.tracker._app.test_client().get(self.url).get_json()
 
-    def cancel(self, start, percent, task=None):
+    def cancel(self, start, percent, task=None, name=None):
         self.at(start)
         metadata = {} if task is None else {"subtask_id": str(task), "subtask_name": "Plate"}
+        if name is not None:
+            metadata["subtask_name"] = name
         report = {"gcode_state": "RUNNING", "ams": {"tray_now": "1"}, **metadata}
         self.tracker.update_ams_data(report["ams"])
-        observe = self.tracker._print_usage.observe
-        observe(report, self.tracker._confirmed_feed())
+        observe = self.tracker._observe_print
+        observe(report)
         self.at(start + 598)
-        observe({"mc_percent": percent}, 1)
+        observe({"mc_percent": percent})
         self.at(start + 600)
-        observe({"gcode_state": "FAILED", "mc_percent": 0}, 1)
-        observe({"gcode_state": "IDLE"}, 1)
+        observe({"gcode_state": "FAILED", "mc_percent": 0})
+        observe({"gcode_state": "IDLE"})
 
-    def plan(self, task, start, grams, slot=1, start_delta=-20, end_delta=4):
-        hit = {"deviceId": "printer", "id": task, "status": 3, "title": "Plate",
-               "startTime": (self.origin + timedelta(seconds=start + start_delta)).isoformat(),
-               "endTime": (self.origin + timedelta(seconds=start + 600 + end_delta)).isoformat(),
-               "weight": grams, "useAms": True, "amsMapping": [slot],
-               "amsDetailMapping": [{"ams": slot, "weight": grams}]}
-        plan, = interrupted_estimates([hit], "printer")
+    def hit(self, task, start, grams, slot=1, start_delta=-20, end_delta=4):
+        return {"deviceId": "printer", "id": task, "status": 3, "title": "Plate",
+                "startTime": (self.origin + timedelta(seconds=start + start_delta)).isoformat(),
+                "endTime": (self.origin + timedelta(seconds=start + 600 + end_delta)).isoformat(),
+                "weight": grams, "useAms": True, "amsMapping": [slot],
+                "amsDetailMapping": [{"ams": slot, "weight": grams}]}
+
+    def plan(self, *args, **kwargs):
+        plan, = cloud_print_usage.interrupted_estimates([self.hit(*args, **kwargs)], "printer")
         return plan
+
+    def sync_history(self, *hits):
+        plans = list(cloud_print_usage.history_plans(hits, "printer"))
+        return self.tracker.apply_print_estimates(plans)
+
+    def previous_attempt(self):
+        self.cancel(120, 10, task=11)
+        previous = self.hit(11, 120, 80, end_delta=0)
+        self.assertEqual(1, self.sync_history(previous))
+        self.assertEqual(992, self.detail()["remaining_grams"])
+        return previous
+
+    def test_named_local_retries_wait_for_cloud_then_count_independently(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25, name="Plate")
+        self.at(1560)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(992, self.detail()["remaining_grams"])
+        self.at(1650)
+        self.assertEqual(1, self.sync_history(previous))
+        self.cancel(1680, 30, name="Plate")
+        self.at(2430)
+        self.assertEqual(1, self.sync_history(previous))
+        self.assertEqual(0, self.sync_history(previous))
+        detail = self.detail()
+        self.assertEqual(948, detail["remaining_grams"])
+        self.assertEqual([("repeat", 24), ("repeat", 20), ("partial", 8)],
+                         [(r["usage_kind"], r["estimated_grams"]) for r in detail["print_usage"]])
+        row = detail["print_usage"][1]
+        response = self.tracker._app.test_client().post(
+            self.url + "/print-usage/" + str(row["job_id"]),
+            json={"timestamp": row["timestamp"], "expected_grams": 20, "grams": 17})
+        self.assertEqual(200, response.status_code)
+        self.tracker = FilamentTracker()
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(951, self.detail()["remaining_grams"])
+        self.assertEqual("manual", self.detail()["print_usage"][1]["usage_kind"])
+
+    def test_unnamed_local_retry_needs_explicit_plan_confirmation_once(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25)
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        detail = self.detail()
+        self.assertEqual(992, detail["remaining_grams"])
+        row = detail["print_usage"][0]
+        plan = row["repeat_plan"]
+        self.assertEqual({"grams", "title", "started_at", "used_grams"}, set(plan))
+        self.assertEqual((80, "Plate", 20), (plan["grams"], plan["title"], plan["used_grams"]))
+        endpoint = self.url + "/print-usage/" + str(row["job_id"]) + "/confirm-plan"
+        payload = {"timestamp": row["timestamp"], "plan_started_at": plan["started_at"],
+                   "plan_grams": plan["grams"]}
+        post = self.tracker._app.test_client().post
+        self.assertEqual(409, post(endpoint, json={**payload, "plan_grams": 90}).status_code)
+        self.assertEqual(200, post(endpoint, json=payload).status_code)
+        self.assertEqual(409, post(endpoint, json=payload).status_code)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(972, self.detail()["remaining_grams"])
+        self.assertEqual("repeat", self.detail()["print_usage"][0]["usage_kind"])
+
+    def test_newer_unusable_cloud_attempt_prevents_reusing_an_older_plan(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25, name="Plate")
+        self.at(1650)
+        newer = self.hit(12, 900, 120)
+        for change in ({"status": 4}, {"weight": 0}, {"skipObjects": [1]}):
+            with self.subTest(change=change):
+                self.assertEqual(0, self.sync_history({**newer, **change}, previous))
+                self.assertEqual(992, self.detail()["remaining_grams"])
+                self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
+
+    def test_different_name_or_explicit_task_id_prevents_plan_reuse(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25, name="Other plate")
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        self.cancel(1680, 30, task=12)
+        self.at(2430)
+        self.assertEqual(0, self.sync_history(previous))
+        detail = self.detail()
+        self.assertEqual(992, detail["remaining_grams"])
+        for row in detail["print_usage"][:2]:
+            self.assertIsNone(row.get("repeat_plan"))
+
+    def test_cloud_plan_for_current_attempt_takes_precedence_over_same_title(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25, name="Plate")
+        self.at(1650)
+        current = self.hit(12, 900, 120)
+        self.assertEqual(1, self.sync_history(current, previous))
+        self.assertEqual(0, self.sync_history(previous, current))
+        detail = self.detail()
+        self.assertEqual(962, detail["remaining_grams"])
+        row = detail["print_usage"][0]
+        self.assertEqual(("partial", 30), (row["usage_kind"], row["estimated_grams"]))
+
+    def test_roll_replacement_between_attempts_blocks_plan_reuse(self):
+        previous = self.previous_attempt()
+        for second, material in [(750, "PLA"), (810, "ABS")]:
+            self.at(second)
+            self.tracker.update_ams_data({"ams": [{"id": "0", "tray": [
+                {"id": "1", "tray_type": material, "tray_color": "FFFFFFFF"}]}]})
+        self.cancel(900, 25, name="Plate")
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(992, self.detail()["remaining_grams"])
+        self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
+
+    def test_late_cloud_record_withdraws_unconfirmed_suggestion(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25)
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        row = self.detail()["print_usage"][0]
+        preview = row["repeat_plan"]
+        self.assertEqual(1, self.sync_history(previous, self.hit(12, 900, 120)))
+        stale = self.tracker._app.test_client().post(
+            self.url + "/print-usage/" + str(row["job_id"]) + "/confirm-plan",
+            json={"timestamp": row["timestamp"], "plan_started_at": preview["started_at"],
+                  "plan_grams": preview["grams"]})
+        self.assertEqual(409, stale.status_code)
+        detail = self.detail()
+        self.assertEqual(962, detail["remaining_grams"])
+        self.assertEqual("partial", detail["print_usage"][0]["usage_kind"])
+        self.assertIsNone(detail["print_usage"][0].get("repeat_plan"))
 
     def test_separate_reprints_use_their_own_plans_despite_skew_and_missing_metadata(self):
         self.cancel(120, 14, task=11)

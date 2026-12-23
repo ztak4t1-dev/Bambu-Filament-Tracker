@@ -70,6 +70,14 @@ def install(conn):
             adjusted_at TEXT NOT NULL,
             PRIMARY KEY(job_id, tray_uuid)
         );
+        CREATE TABLE IF NOT EXISTS print_repeat_plans (
+            job_id INTEGER PRIMARY KEY REFERENCES spool_print_jobs(id),
+            slot INTEGER NOT NULL,
+            tray_uuid TEXT NOT NULL,
+            title TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            planned_mg INTEGER NOT NULL CHECK(planned_mg > 0)
+        );
     """)
     if 'confirmed_at' not in {row[1] for row in conn.execute('PRAGMA table_info(ams_print_slots)')}:
         conn.execute('ALTER TABLE ams_print_slots ADD COLUMN confirmed_at TEXT')
@@ -87,7 +95,7 @@ def for_spool(conn, tray_uuid, spool=None):
                COALESCE(a.finished_at, e.finished_at) AS estimate_finished_at,
                CASE WHEN m.job_id IS NOT NULL THEN 1 WHEN e.job_id IS NOT NULL THEN 1
                     ELSE a.debited END AS estimate_debited,
-               m.adjusted_at,
+               m.adjusted_at, p.title AS plan_title, p.started_at AS plan_start, p.planned_mg,
                EXISTS(SELECT 1 FROM ams_print_slots x WHERE x.job_id=j.id AND x.interrupted=1) AS gap,
                EXISTS(SELECT 1 FROM spool_print_feeds x WHERE x.job_id=j.id AND x.tray_uuid!=f.tray_uuid) AS multiple,
                EXISTS(SELECT 1 FROM ams_print_slots x WHERE x.job_id=j.id
@@ -96,6 +104,7 @@ def for_spool(conn, tray_uuid, spool=None):
         LEFT JOIN external_print_estimates e ON e.job_id = j.id
         LEFT JOIN ams_print_estimates a ON a.job_id = j.id AND a.tray_uuid = f.tray_uuid
         LEFT JOIN print_usage_adjustments m ON m.job_id=j.id AND m.tray_uuid=f.tray_uuid
+        LEFT JOIN print_repeat_plans p ON p.job_id=j.id AND p.tray_uuid=f.tray_uuid
         WHERE f.tray_uuid = ? ORDER BY f.timestamp DESC
     """, (tray_uuid,))
     result = []
@@ -113,7 +122,7 @@ def for_spool(conn, tray_uuid, spool=None):
         if row['adjusted_at']:
             kind = 'manual'
         elif row['estimated_grams'] is not None:
-            kind = 'partial' if stopped else 'complete'
+            kind = 'repeat' if row['planned_mg'] else 'partial' if stopped else 'complete'
         # Old versions recorded a feed without the terminal state. Permit
         # an explicit amount on those closed jobs, never infer their progress.
         entry['usage_kind'] = kind
@@ -129,7 +138,14 @@ def for_spool(conn, tray_uuid, spool=None):
                                       else 'gap' if row['gap'] else 'cloud')
         entry['can_confirm_roll'] = bool(spool and (row['open'] or entry['usage_pending'] == 'gap')
                                          and continuity_candidate(conn, spool, row))
-        del entry['gap'], entry['multiple']
+        if kind == 'repeat':
+            entry['plan_grams'] = row['planned_mg'] / 1000
+        elif entry['usage_pending'] == 'cloud' and row['planned_mg']:
+            entry['repeat_plan'] = dict(title=row['plan_title'], started_at=row['plan_start'],
+                                        grams=row['planned_mg'] / 1000,
+                                        used_grams=_usage_mg(row, row['planned_mg']) / 1000)
+        for field in ('gap', 'multiple', 'planned_mg', 'plan_start', 'plan_title'):
+            del entry[field]
         result.append(entry)
     return result
 
@@ -182,6 +198,7 @@ def delete_for_spool(conn, tray_uuid):
                     SELECT job_id FROM spool_print_feeds WHERE tray_uuid = ?)""", (tray_uuid,))
     conn.execute("DELETE FROM spool_print_feeds WHERE tray_uuid = ?", (tray_uuid,))
     conn.execute("DELETE FROM print_usage_adjustments WHERE tray_uuid = ?", (tray_uuid,))
+    conn.execute("DELETE FROM print_repeat_plans WHERE tray_uuid = ?", (tray_uuid,))
     # Preserve slot identities/ledger keys of deleted rolls for mixed-print attribution and deduplication.
     conn.execute("""DELETE FROM spool_print_jobs WHERE open = 0
                     AND NOT EXISTS (SELECT 1 FROM spool_print_feeds WHERE job_id = spool_print_jobs.id)
@@ -239,7 +256,7 @@ def has_pending_ams(conn):
         LIMIT 1""").fetchone() is not None
 
 
-def _utc_timestamp(value):
+def utc_timestamp(value):
     if not isinstance(value, str):
         return None
     try:
@@ -258,8 +275,8 @@ def _milligrams(grams):
 
 
 def _window(task):
-    started = _utc_timestamp(task.get("started_at"))
-    finished = _utc_timestamp(task.get("finished_at"))
+    started = utc_timestamp(task.get("started_at"))
+    finished = utc_timestamp(task.get("finished_at"))
     task_id = _identifier(task.get("task_id"))
     if not task_id or not started or not finished or started >= finished:
         return None
@@ -336,7 +353,7 @@ def match_prints(conn, tasks):
     candidates = defaultdict(list)
     owners = defaultdict(set)
     jobs = conn.execute("""
-        SELECT j.*, f.timestamp AS first_feed, s.source, a.slot, a.interrupted,
+        SELECT j.*, f.timestamp AS first_feed, f.tray_uuid, s.source, a.slot, a.interrupted,
                EXISTS(SELECT 1 FROM print_usage_adjustments m WHERE m.job_id=j.id) AS manual,
                EXISTS(SELECT 1 FROM ams_print_estimates e WHERE e.job_id=j.id) OR
                EXISTS(SELECT 1 FROM external_print_estimates e WHERE e.job_id=j.id) AS estimated
@@ -357,7 +374,14 @@ def match_prints(conn, tasks):
     for index, job in reversed(list(enumerate(jobs))):
         if job['manual'] or job['estimated']:
             continue
+        conn.execute("DELETE FROM print_repeat_plans WHERE job_id=?", (job['id'],))
         keys = candidates[job['id']]
+        if not keys and not job['interrupted'] and not job['task'] and job['source'] == 'ams':
+            repeat = _repeat_plan(conn, job, plans, conflicts)
+            if repeat:
+                if job['name']:
+                    yield repeat
+                continue
         if job['interrupted'] or len(keys) != 1 or keys[0] in conflicts or len(owners[keys[0]]) != 1:
             if index < 6:
                 _log_pending(job, plans, len(keys))
@@ -365,6 +389,60 @@ def match_prints(conn, tasks):
         task, (key, start, end) = plans[keys[0]]
         # Check the full union for swaps, including any skew at either end.
         yield task, (job, key, min(start, job['first_feed']), max(end, job['ended_at']))
+
+
+def _repeat_plan(conn, job, plans, conflicts):
+    """Local retries can be missing from the cloud entirely. Never reuse by name alone."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    if _seconds(now, job['ended_at']) < 120:
+        return None  # Let delayed cloud records arrive first.
+    choices = []
+    for key, (task, (_, started, finished)) in plans.items():
+        if key in conflicts or 'repeat_before' not in task or set(task.get('ams_grams', {})) != {job['slot']}:
+            continue
+        if task['repeat_before'] and task['repeat_before'] <= job['ended_at']:
+            continue
+        if not 30 <= _seconds(job['first_feed'], finished) <= 6 * 3600:
+            continue
+        if job['name'] and _title(job['name']) != _title(task.get('title')):
+            continue
+        choices.append((task, started, finished))
+    if len(choices) != 1:
+        return None
+    task, started, finished = choices[0]
+    # Verify the same physical mount was present at the end of the source
+    # plate and through the retry. Operator-confirmed MQTT gaps are allowed.
+    if not _same_mount(conn, job['id'], job['slot'], job['tray_uuid'], finished, job['ended_at']):
+        return None
+    mg = _milligrams(task['ams_grams'][job['slot']])
+    if not mg or not _usage_mg(job, mg):
+        return None
+    conn.execute("""INSERT INTO print_repeat_plans(job_id,slot,tray_uuid,title,started_at,planned_mg)
+                    VALUES(?,?,?,?,?,?)""",
+                 (job['id'], job['slot'], job['tray_uuid'], task['title'], started, mg))
+    # Without a reported title only the operator can establish that the
+    # preceding plan belongs to this attempt. Keep it as a suggestion.
+    return _repeat_match(job, job['slot'], mg, task['title'])
+
+
+def _repeat_match(job, slot, planned_mg, title):
+    # One local estimate per attempt. Never consume the original ledger key.
+    task = dict(ams_grams={slot: planned_mg / 1000}, title=title, cancelled=True)
+    return task, (job, 'local-repeat-' + str(job['id']), job['first_feed'], job['ended_at'])
+
+
+def confirm_plan(conn, entry, record_level):
+    row = conn.execute("""SELECT j.*, p.title, p.slot, p.planned_mg, f.timestamp AS first_feed
+                          FROM print_repeat_plans p JOIN spool_print_jobs j ON j.id=p.job_id
+                          JOIN spool_print_feeds f ON f.job_id=j.id AND f.tray_uuid=p.tray_uuid
+                          WHERE j.id=? AND j.open=0""", (entry['job_id'],)).fetchone()
+    if not row:
+        return False
+    task, match = _repeat_match(row, row['slot'], row['planned_mg'], row['title'])
+    if not apply_ams_estimates(conn, task, match, record_level):
+        return False
+    conn.execute("UPDATE spool_print_jobs SET name=? WHERE id=?", (row['title'], row['id']))
+    return True
 
 
 def _log_pending(job, plans, count):
@@ -433,6 +511,22 @@ def apply_external_estimate(conn, task, match, record_level):
     return True
 
 
+def _same_mount(conn, job_id, slot, uid, started, finished):
+    span = conn.execute("""SELECT * FROM ams_slot_mounts WHERE slot=? AND mounted_at<=?
+                           AND (removed_at IS NULL OR removed_at>?) ORDER BY id""",
+                        (slot, finished, started)).fetchall()
+    if (not span or span[0]['mounted_at'] > started
+            or (span[-1]['removed_at'] is not None and span[-1]['removed_at'] <= finished)
+            or any(m['tray_uuid'] != uid for m in span)):
+        return False
+    if len(span) == 1:
+        return True
+    observed = conn.execute("""SELECT confirmed_at FROM ams_print_slots
+                               WHERE job_id=? AND slot=? AND tray_uuid=?""", (job_id, slot, uid)).fetchone()
+    return bool(observed and observed[0] and all(m['interrupted'] and m['removed_at'] <= observed[0]
+                                                for m in span[:-1]))
+
+
 def apply_ams_estimates(conn, task, match, record_level):
     """Debit each mapped slot only with one observed physical occupant throughout the print."""
     amounts = task.get("ams_grams")
@@ -462,19 +556,7 @@ def apply_ams_estimates(conn, task, match, record_level):
         roll = conn.execute("SELECT * FROM spools WHERE tray_uuid=? AND source='ams' AND is_rfid=0", (uid,)).fetchone()
         if not roll or _adjusted(conn, job['id'], uid):
             continue
-        mount = conn.execute("""SELECT 1 FROM ams_slot_mounts WHERE slot=? AND tray_uuid=? AND mounted_at<=?
-                                AND (removed_at IS NULL OR removed_at>?)""", (slot, uid, started, finished)).fetchone()
-        if not mount and observed[0]['confirmed_at']:
-            # The operator verified this job's roll after a gap. The interval
-            # before and after that confirmation must still be the same roll.
-            span = conn.execute("""SELECT * FROM ams_slot_mounts WHERE slot=? AND mounted_at<=?
-                                    AND (removed_at IS NULL OR removed_at>?) ORDER BY id""",
-                                (slot, finished, started)).fetchall()
-            mount = (span and span[0]['mounted_at'] <= started
-                     and (span[-1]['removed_at'] is None or span[-1]['removed_at'] > finished)
-                     and all(m['tray_uuid'] == uid for m in span)
-                     and all(m['interrupted'] and m['removed_at'] <= observed[0]['confirmed_at'] for m in span[:-1]))
-        if not mount:
+        if not _same_mount(conn, job['id'], slot, uid, started, finished):
             continue
         # A manually weighed/replaced roll supersedes older jobs. The job's weight still belongs in its history.
         known_percent = roll["manual_remain_percent"] is not None or (roll["remain_percent"] or 0) > 0
@@ -497,7 +579,8 @@ def apply_ams_estimates(conn, task, match, record_level):
         if debit:
             conn.execute("UPDATE spools SET ams_used_mg=ams_used_mg+? WHERE tray_uuid=?", (used, uid))
             updated = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (uid,)).fetchone()
-            record_level(conn, roll, updated, datetime.now(timezone.utc).replace(tzinfo=None).isoformat(), job_name=job["name"])
+            record_level(conn, roll, updated, datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                         job_name=job["name"] or task.get('title'))
         applied += 1
     return applied
 

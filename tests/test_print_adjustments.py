@@ -102,6 +102,20 @@ class PrintAdjustmentsTests(unittest.TestCase):
         self.assertEqual([85.2, 17], [r['estimated_grams'] for r in self.detail()['print_usage']])
         self.assertFalse(self.tracker.has_pending_prints())
 
+    def test_same_roll_can_be_confirmed_while_paused_without_a_debit(self):
+        self.at(1)
+        self.running('42')
+        self.at(2)
+        self.tracker._reset_connection()
+        self.at(3)
+        self.mount()
+        self.tracker._observe_print({'gcode_state': 'PAUSE', 'subtask_id': '42',
+                                     'ams': {'tray_now': '1'}, 'mc_percent': 0})
+        self.assertEqual(200, self.confirm(self.usage()).status_code)
+        self.assertTrue(self.usage()['roll_confirmed'])
+        self.assertTrue(self.usage()['open'])
+        self.assertEqual(1000, self.detail()['remaining_grams'])
+
     def test_explicit_confirmation_required_again_after_second_gap_or_swap(self):
         self.at(1)
         self.running('42')

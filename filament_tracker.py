@@ -940,16 +940,17 @@ class FilamentTracker:
                 finally:
                     conn.close()
 
-        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>', defaults={'confirm_roll': False})
-        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>/confirm-roll', defaults={'confirm_roll': True})
-        def api_print_usage(tray_uuid, job_id, confirm_roll):
+        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>', defaults={'action': 'adjust'})
+        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>/confirm-roll', defaults={'action': 'roll'})
+        @app.post('/api/spools/<tray_uuid>/print-usage/<int:job_id>/confirm-plan', defaults={'action': 'plan'})
+        def api_print_usage(tray_uuid, job_id, action):
             auth_error = require_api_key()
             if auth_error:
                 return auth_error
             data = request.get_json(silent=True)
             if not isinstance(data, dict) or not isinstance(data.get('timestamp'), str):
                 return jsonify(error="The original print timestamp is required."), 400
-            if not confirm_roll:
+            if action == 'adjust':
                 grams = data.get('grams')
                 if (type(grams) not in (float, int) or not 0 <= grams <= 100000
                         or round(grams, 3) != grams or 'expected_grams' not in data):
@@ -965,11 +966,18 @@ class FilamentTracker:
                 if not entry:
                     return jsonify(error="This print was not found on this roll. Reopen its history."), 409
                 now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
-                if confirm_roll:
+                if action == 'plan':
+                    plan = entry.get('repeat_plan')
+                    if (not plan or not entry['can_adjust'] or plan['started_at'] != data.get('plan_started_at')
+                            or type(data.get('plan_grams')) not in (int, float) or plan['grams'] != data['plan_grams']
+                            or not spool_print_usage.confirm_plan(conn, entry, tracker._record_level)):
+                        return jsonify(error="The plan or roll changed. Reopen this print's history."), 409
+                elif action == 'roll':
                     if not entry['can_confirm_roll']:
                         return jsonify(error="This print no longer needs confirmation or the roll changed."), 409
                     slot = row['last_ams_unit'] * 4 + row['last_tray_slot']
-                    if entry['open'] and (tracker._confirmed_feed() != slot or tracker._print_usage.state != 'RUNNING'
+                    if entry['open'] and (tracker._confirmed_feed() != slot
+                            or tracker._print_usage.state not in ('RUNNING', 'PAUSE')
                             or (tracker._sync_client and not tracker._sync_client.sync_status()['feed_confirmed'])):
                         return jsonify(error="Wait for the printer to report this slot in use."), 409
                     conn.execute("""UPDATE ams_print_slots SET interrupted=0, confirmed_at=?
