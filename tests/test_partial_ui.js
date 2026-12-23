@@ -166,7 +166,25 @@ test('a stopped print with a connection gap allows both roll confirmation and a 
     assert.deepEqual(posts[1].body, { timestamp: row.timestamp, grams: 9, expected_grams: null });
 });
 
-test('previous plan requires confirmation and submits the original plan identity, not a manual amount', async () => {
+test('same-roll estimates show their source without attributing the previous name to this print', () => {
+    const { ui, elements, buttons } = dashboard();
+    const row = { ...stopped, usage_kind: 'repeat', inferred_from_roll: true, progress: 19,
+        plan_grams: 109.57, estimated_grams: 20.818, job_name: 'Previous plate' };
+    ui.renderUsageHistory({ tray_uuid: 'roll', print_usage: [row] });
+    const table = elements['usage-rows'];
+    assert.match(table.innerHTML, /Failed · 19%.*Estimated from previous print · 20.818 g.*Plan · 109.57 g/);
+    assert.match(table.innerHTML, /Same AMS slot and roll/);
+    assert.match(table.innerHTML, /Name unavailable/);
+    assert.doesNotMatch(table.innerHTML, /Previous plate|Use previous plan|History only/);
+    assert.match(table.innerHTML, /Edit usage for print #11/);
+    assert.equal(buttons.length, 1);
+    ui.renderUsageHistory({ tray_uuid: 'roll', print_usage: [{ ...row, inferred_from_roll: false }] });
+    assert.match(table.innerHTML, /Reprint estimate · 20.818 g/);
+    assert.match(table.innerHTML, /Previous plate/);
+    assert.doesNotMatch(table.innerHTML, /Same AMS slot and roll|Name unavailable/);
+});
+
+test('a suggested plan requires confirmation and submits the original plan identity', async () => {
     const { ui, elements, buttons, posts } = dashboard();
     const plan = { started_at: '2026-12-22T10:00:00Z', grams: 120, used_grams: 24, title: 'Previous <plate>' };
     const row = { ...stopped, job_name: null, usage_kind: null, progress: 20, estimated_grams: null,

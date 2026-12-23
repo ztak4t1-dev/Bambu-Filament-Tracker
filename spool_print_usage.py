@@ -141,6 +141,9 @@ def for_spool(conn, tray_uuid, spool=None):
                                          and continuity_candidate(conn, spool, row))
         if kind == 'repeat':
             entry['plan_grams'] = row['planned_mg'] / 1000
+            # A confirmed or identified plate has a saved name. A roll-only
+            # inference leaves the actual print identity unknown.
+            entry['inferred_from_roll'] = not row['job_name']
         elif entry['usage_pending'] == 'cloud' and row['planned_mg']:
             entry['repeat_plan'] = dict(title=row['plan_title'], started_at=row['plan_start'],
                                         grams=row['planned_mg'] / 1000,
@@ -350,17 +353,21 @@ def _stop_matches(job, task, window):
 
 def match_prints(conn, tasks):
     """Resolve stopped attempts one-to-one across the entire cloud response."""
-    plans, conflicts = {}, set()
+    plans, previous, conflicts = {}, {}, set()
     for task in tasks:
         window = _window(task)
         if not window:
             continue
+        key = window[0]
+        if 'repeat_before' in task:
+            if key in previous and previous[key][0] != task:
+                conflicts.add(key)
+            previous[key] = task, window
         if not task.get('cancelled'):
             match = _completed_job(conn, task, window)
             if match:
                 yield task, match
             continue
-        key = window[0]
         if key in plans and plans[key][0] != task:
             conflicts.add(key)
         plans[key] = task, window
@@ -392,11 +399,9 @@ def match_prints(conn, tasks):
         conn.execute("DELETE FROM print_repeat_plans WHERE job_id=?", (job['id'],))
         keys = candidates[job['id']]
         if not keys and not job['interrupted'] and not job['task'] and job['source'] == 'ams':
-            repeat = _repeat_plan(conn, job, plans, conflicts)
+            repeat = _repeat_plan(conn, job, previous, conflicts)
             if repeat:
-                task, match = repeat
-                if _title(job['name'] or job['file_title']) == _title(task['title']):
-                    yield task, match
+                yield repeat
                 continue
         if job['interrupted'] or len(keys) != 1 or keys[0] in conflicts or len(owners[keys[0]]) != 1:
             if index < 6:
@@ -407,6 +412,21 @@ def match_prints(conn, tasks):
         yield task, (job, key, min(start, job['first_feed']), max(end, job['ended_at']))
 
 
+def _same_retry_series(conn, job, finished, title):
+    """A printer-only launch can also supersede the last cloud plan."""
+    intervening = conn.execute("""
+        SELECT j.task, j.name, j.file_title, f.tray_uuid, a.slot
+        FROM spool_print_jobs j JOIN spool_print_feeds f ON f.job_id=j.id
+        LEFT JOIN ams_print_slots a ON a.job_id=j.id AND a.tray_uuid=f.tray_uuid
+        WHERE j.id<? AND f.timestamp>?""", (job['id'], finished))
+    for other in intervening:
+        label = _title(other['name'] or other['file_title'])
+        if (other['task'] or (label and label != title) or other['slot'] != job['slot']
+                or other['tray_uuid'] != job['tray_uuid']):
+            return False
+    return True
+
+
 def _repeat_plan(conn, job, plans, conflicts):
     """Local retries can be missing from the cloud entirely. Never reuse by name alone."""
     now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
@@ -414,13 +434,11 @@ def _repeat_plan(conn, job, plans, conflicts):
         return None  # Let delayed cloud records arrive first.
     choices = []
     for key, (task, (_, started, finished)) in plans.items():
-        if key in conflicts or 'repeat_before' not in task or set(task.get('ams_grams', {})) != {job['slot']}:
+        if key in conflicts or set(task.get('ams_grams', {})) != {job['slot']}:
             continue
         if task['repeat_before'] and task['repeat_before'] <= job['ended_at']:
             continue
         if not 30 <= _seconds(job['first_feed'], finished) <= 6 * 3600:
-            continue
-        if job['name'] and _title(job['name']) != _title(task.get('title')):
             continue
         choices.append((task, started, finished))
     if len(choices) != 1:
@@ -432,28 +450,33 @@ def _repeat_plan(conn, job, plans, conflicts):
     if not _same_mount(conn, job['id'], job['slot'], job['tray_uuid'], job['first_feed'], job['ended_at']):
         logger.info("Stopped print #%d: no continuous mount during retry", job['id'])
         return None
-    identified = _title(job['name'] or job['file_title']) == _title(task['title'])
-    if identified:
-        # A reconnect between attempts is not a gap within the print. Reject
-        # automatic reuse on any observed removal or different occupant.
-        changed = conn.execute("""SELECT 1 FROM ams_slot_mounts WHERE slot=? AND mounted_at<=?
-            AND (removed_at IS NULL OR removed_at>?)
-            AND (tray_uuid!=? OR (removed_at<=? AND interrupted=0)) LIMIT 1""",
-            (job['slot'], job['first_feed'], finished, job['tray_uuid'], job['first_feed'])).fetchone()
-        if changed:
-            logger.info("Stopped print #%d: slot changed before retry", job['id'])
-            return None
-    else:
-        logger.info("Stopped print #%d: preceding plan requires plate confirmation", job['id'])
+    label = _title(job['name'] or job['file_title'])
+    title = _title(task['title'])
+    if (label and label != title) or not _same_retry_series(conn, job, finished, title):
+        return None
+    # A reconnect between attempts can split one mount into two. Require
+    # positive evidence of the same roll during the source print for an
+    # unnamed retry. A real removal or another occupant breaks the series.
+    mounts = conn.execute("""SELECT tray_uuid, mounted_at, removed_at, interrupted
+        FROM ams_slot_mounts WHERE slot=? AND mounted_at<=?
+        AND (removed_at IS NULL OR removed_at>?)""",
+        (job['slot'], job['first_feed'], started)).fetchall()
+    if any(m['tray_uuid'] != job['tray_uuid'] or
+           (m['removed_at'] and m['removed_at'] <= job['first_feed'] and not m['interrupted'])
+           for m in mounts):
+        logger.info("Stopped print #%d: slot changed before retry", job['id'])
+        return None
     mg = _milligrams(task['ams_grams'][job['slot']])
     if not mg or not _usage_mg(job, mg):
         return None
     conn.execute("""INSERT INTO print_repeat_plans(job_id,slot,tray_uuid,title,started_at,planned_mg)
                     VALUES(?,?,?,?,?,?)""",
                  (job['id'], job['slot'], job['tray_uuid'], task['title'], started, mg))
-    # Without a reported title only the operator can establish that the
-    # preceding plan belongs to this attempt. Keep it as a suggestion.
-    return _repeat_match(job, job['slot'], mg, task['title'])
+    if not label and not any(m['mounted_at'] <= finished for m in mounts):
+        logger.info("Stopped print #%d: previous roll unknown, awaiting confirmation", job['id'])
+        return None
+    # Only save a plate name when independently identified or confirmed.
+    return _repeat_match(job, job['slot'], mg, task['title'] if label else None)
 
 
 def _repeat_match(job, slot, planned_mg, title):
@@ -611,7 +634,7 @@ def apply_ams_estimates(conn, task, match, record_level):
             conn.execute("UPDATE spools SET ams_used_mg=ams_used_mg+? WHERE tray_uuid=?", (used, uid))
             updated = conn.execute("SELECT * FROM spools WHERE tray_uuid=?", (uid,)).fetchone()
             record_level(conn, roll, updated, datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
-                         job_name=job["name"] or task.get('title'))
+                         job_name=job["name"] or task.get('title') or f"Print #{job['id']}")
         applied += 1
     return applied
 

@@ -95,13 +95,99 @@ class CancelRecoveryTests(unittest.TestCase):
         self.assertEqual(951, self.detail()["remaining_grams"])
         self.assertEqual("manual", self.detail()["print_usage"][1]["usage_kind"])
 
-    def test_unnamed_local_retry_needs_explicit_plan_confirmation_once(self):
+    def test_consecutive_unnamed_retries_share_plan_and_debit_once_per_attempt(self):
         previous = self.previous_attempt()
+        self.cancel(900, 19)
+        self.at(1560)
+        self.assertEqual(0, self.sync_history(previous))
+        self.cancel(1680, 30)
+        self.at(2430)
+        self.assertEqual(2, self.sync_history(previous))
+        self.assertEqual(0, self.sync_history(previous))
+        detail = self.detail()
+        self.assertEqual(953, detail["remaining_grams"])
+        self.assertEqual([("repeat", 24), ("repeat", 15.2), ("partial", 8)],
+                         [(r["usage_kind"], r["estimated_grams"]) for r in detail["print_usage"]])
+        for row in detail["print_usage"]:
+            self.assertIsNone(row.get("repeat_plan"))
+        for row in detail["print_usage"][:2]:
+            self.assertTrue(row["inferred_from_roll"])
+            self.assertIsNone(row["job_name"])
+        self.tracker = FilamentTracker()
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertFalse(self.tracker.has_pending_prints())
+        self.assertEqual(47.2, self.detail()["estimated_used_grams"])
+        row = self.detail()["print_usage"][0]
+        self.assertTrue(row["inferred_from_roll"])
+        response = self.tracker._app.test_client().post(
+            self.url + "/print-usage/" + str(row["job_id"]),
+            json={"timestamp": row["timestamp"], "expected_grams": 24, "grams": 17})
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(960, self.detail()["remaining_grams"])
+        self.assertEqual("manual", self.detail()["print_usage"][0]["usage_kind"])
+
+    def test_intervening_local_print_prevents_falling_back_to_an_older_plan(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25, name="Different model")
+        self.cancel(1680, 30)
+        self.at(2430)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(992, self.detail()["remaining_grams"])
+        for row in self.detail()["print_usage"][:2]:
+            self.assertIsNone(row.get("repeat_plan"))
+            self.assertIsNone(row["estimated_grams"])
+
+    def test_unnamed_retry_preserves_manual_usage_entered_before_cloud_poll(self):
+        previous = self.previous_attempt()
+        self.cancel(900, 25)
+        row = self.detail()["print_usage"][0]
+        response = self.tracker._app.test_client().post(
+            self.url + "/print-usage/" + str(row["job_id"]),
+            json={"timestamp": row["timestamp"], "expected_grams": None, "grams": 17})
+        self.assertEqual(200, response.status_code)
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(975, self.detail()["remaining_grams"])
+        self.assertEqual("manual", self.detail()["print_usage"][0]["usage_kind"])
+
+    def test_completed_plate_can_supply_a_plan_for_an_unnamed_cancelled_retry(self):
+        self.at(120)
+        self.tracker.update_ams_data({"tray_now": "1"})
+        self.tracker._observe_print({"gcode_state": "RUNNING", "subtask_id": "11", "subtask_name": "Plate",
+                                     "ams": {"tray_now": "1"}})
+        self.at(720)
+        self.tracker._observe_print({"gcode_state": "FINISH", "mc_percent": 100})
+        previous = {**self.hit(11, 120, 80, end_delta=0), "status": 2}
+        self.assertEqual(1, self.sync_history(previous))
+        self.cancel(900, 25)
+        self.at(1650)
+        self.assertEqual(1, self.sync_history(previous))
+        self.assertEqual(0, self.sync_history(previous))
+        detail = self.detail()
+        self.assertEqual(900, detail["remaining_grams"])
+        self.assertEqual([("repeat", 20), ("complete", 80)],
+                         [(r["usage_kind"], r["estimated_grams"]) for r in detail["print_usage"]])
+
+    def test_completed_multicolor_plan_is_not_a_source_for_unnamed_retry(self):
+        self.cancel(900, 25)
+        self.at(1650)
+        for extra in (0, 10):
+            with self.subTest(second_slot_grams=extra):
+                previous = {**self.hit(11, 120, 80), "status": 2, "amsMapping": [1, 2],
+                            "amsDetailMapping": [{"ams": 1, "weight": 80 - extra}, {"ams": 2, "weight": extra}]}
+                self.assertEqual(0, self.sync_history(previous))
+                self.assertEqual(1000, self.detail()["remaining_grams"])
+                self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
+
+    def test_unknown_occupant_at_previous_plate_end_needs_confirmation_once(self):
+        # This cloud print ended before the first observed mount of the roll.
+        previous = self.hit(11, -700, 80, end_delta=0)
         self.cancel(900, 25)
         self.at(1650)
         self.assertEqual(0, self.sync_history(previous))
         detail = self.detail()
-        self.assertEqual(992, detail["remaining_grams"])
+        self.assertEqual(1000, detail["remaining_grams"])
         row = detail["print_usage"][0]
         plan = row["repeat_plan"]
         self.assertEqual({"grams", "title", "started_at", "used_grams"}, set(plan))
@@ -114,8 +200,9 @@ class CancelRecoveryTests(unittest.TestCase):
         self.assertEqual(200, post(endpoint, json=payload).status_code)
         self.assertEqual(409, post(endpoint, json=payload).status_code)
         self.assertEqual(0, self.sync_history(previous))
-        self.assertEqual(972, self.detail()["remaining_grams"])
+        self.assertEqual(980, self.detail()["remaining_grams"])
         self.assertEqual("repeat", self.detail()["print_usage"][0]["usage_kind"])
+        self.assertFalse(self.detail()["print_usage"][0]["inferred_from_roll"])
 
     def test_newer_unusable_cloud_attempt_prevents_reusing_an_older_plan(self):
         previous = self.previous_attempt()
@@ -146,7 +233,7 @@ class CancelRecoveryTests(unittest.TestCase):
         row = self.detail()["print_usage"][0]
         self.assertEqual(("repeat", "Plate", 20), (row["usage_kind"], row["job_name"], row["estimated_grams"]))
 
-    def test_generic_file_does_not_identify_a_retry_and_proposal_survives_a_prior_gap(self):
+    def test_unnamed_retry_with_generic_filename_survives_reconnect_between_attempts(self):
         previous = self.previous_attempt()
         self.at(750)
         self.tracker._reset_connection()
@@ -159,10 +246,24 @@ class CancelRecoveryTests(unittest.TestCase):
         self.at(1500)
         self.tracker._observe_print({"gcode_state": "FAILED", "mc_percent": 25})
         self.at(1650)
+        self.assertEqual(1, self.sync_history(previous))
         self.assertEqual(0, self.sync_history(previous))
         row = self.detail()["print_usage"][0]
-        self.assertEqual(20, row["repeat_plan"]["used_grams"])
+        self.assertEqual(("repeat", 20), (row["usage_kind"], row["estimated_grams"]))
+        self.assertIsNone(row.get("repeat_plan"))
+        self.assertEqual(972, self.detail()["remaining_grams"])
+
+    def test_conflicting_filename_cannot_auto_debit_the_previous_plate(self):
+        previous = self.previous_attempt()
+        self.at(900)
+        self.tracker._observe_print({"gcode_state": "RUNNING", "gcode_file": "/cache/Other.gcode.3mf",
+                                     "ams": {"tray_now": "1"}})
+        self.at(1500)
+        self.tracker._observe_print({"gcode_state": "FAILED", "mc_percent": 25})
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
         self.assertEqual(992, self.detail()["remaining_grams"])
+        self.assertIsNone(self.detail()["print_usage"][0]["estimated_grams"])
 
     def test_different_name_or_explicit_task_id_prevents_plan_reuse(self):
         previous = self.previous_attempt()
@@ -177,9 +278,9 @@ class CancelRecoveryTests(unittest.TestCase):
         for row in detail["print_usage"][:2]:
             self.assertIsNone(row.get("repeat_plan"))
 
-    def test_cloud_plan_for_current_attempt_takes_precedence_over_same_title(self):
+    def test_current_cloud_plan_takes_precedence_for_unnamed_retry(self):
         previous = self.previous_attempt()
-        self.cancel(900, 25, name="Plate")
+        self.cancel(900, 25)
         self.at(1650)
         current = self.hit(12, 900, 120)
         self.assertEqual(1, self.sync_history(current, previous))
@@ -189,20 +290,28 @@ class CancelRecoveryTests(unittest.TestCase):
         row = detail["print_usage"][0]
         self.assertEqual(("partial", 30), (row["usage_kind"], row["estimated_grams"]))
 
+    def test_unnamed_retry_on_different_slot_cannot_use_previous_plan(self):
+        previous = self.hit(11, 120, 80, slot=2, end_delta=0)
+        self.cancel(900, 25)
+        self.at(1650)
+        self.assertEqual(0, self.sync_history(previous))
+        self.assertEqual(1000, self.detail()["remaining_grams"])
+        self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
+
     def test_roll_replacement_between_attempts_blocks_plan_reuse(self):
         previous = self.previous_attempt()
         for second, material in [(750, "PLA"), (810, "ABS")]:
             self.at(second)
             self.tracker.update_ams_data({"ams": [{"id": "0", "tray": [
                 {"id": "1", "tray_type": material, "tray_color": "FFFFFFFF"}]}]})
-        self.cancel(900, 25, name="Plate")
+        self.cancel(900, 25)
         self.at(1650)
         self.assertEqual(0, self.sync_history(previous))
         self.assertEqual(992, self.detail()["remaining_grams"])
         self.assertIsNone(self.detail()["print_usage"][0].get("repeat_plan"))
 
     def test_late_cloud_record_withdraws_unconfirmed_suggestion(self):
-        previous = self.previous_attempt()
+        previous = self.hit(11, -700, 80, end_delta=0)
         self.cancel(900, 25)
         self.at(1650)
         self.assertEqual(0, self.sync_history(previous))
@@ -215,7 +324,7 @@ class CancelRecoveryTests(unittest.TestCase):
                   "plan_grams": preview["grams"]})
         self.assertEqual(409, stale.status_code)
         detail = self.detail()
-        self.assertEqual(962, detail["remaining_grams"])
+        self.assertEqual(970, detail["remaining_grams"])
         self.assertEqual("partial", detail["print_usage"][0]["usage_kind"])
         self.assertIsNone(detail["print_usage"][0].get("repeat_plan"))
 

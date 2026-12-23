@@ -1175,6 +1175,12 @@ async function saveSpool(spool) {
     }
 }
 
+function usageJobName(row, fallback) {
+    // The printer supplied no title for this attempt.
+    if (row.usage_kind === 'repeat' && row.inferred_from_roll) return 'Name unavailable';
+    return row.job_name || fallback;
+}
+
 function printUsageEvent(row) {
     const terminal = { FAILED: 'Failed', CANCELED: 'Canceled', CANCELLED: 'Canceled', FINISH: 'Finished' };
     const state = row.open ? 'In progress' : terminal[row.terminal_state] ||
@@ -1182,13 +1188,16 @@ function printUsageEvent(row) {
     const progress = row.terminal_state !== 'FINISH' && Number.isFinite(row.progress) ? ' · ' + row.progress + '%' : '';
     const lines = [state + progress];
     if (Number.isFinite(row.estimated_grams)) {
-        const kind = row.usage_kind === 'repeat' ? 'Reprint estimate'
+        const inferred = row.usage_kind === 'repeat' && row.inferred_from_roll;
+        const kind = inferred ? 'Estimated from previous print'
+            : row.usage_kind === 'repeat' ? 'Reprint estimate'
             : row.usage_kind === 'manual' ? 'Corrected'
             : row.usage_kind === 'partial' ? 'Partial estimate' : 'Print estimate';
         lines.push(kind + ' · ' + row.estimated_grams + ' g');
         if (row.usage_kind === 'repeat' && Number.isFinite(row.plan_grams)) {
             lines.push('Plan · ' + row.plan_grams + ' g');
         }
+        if (inferred) lines.push('Same AMS slot and roll');
     }
     if (!row.open && !row.estimate_debited) {
         const pending = {
@@ -1301,7 +1310,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
                     ${action ? `<button type="button" data-index="${index}" aria-label="${action} for print ${escapeHtml(job)}">${action}</button>` : ''}
                 </td>
                 <td class="${amount.length ? 'usage-remaining' : 'usage-unknown'}">${amount.join('<br>') || '—'}</td>
-                <td>${job ? `<span>${escapeHtml(job)}</span>` : ''}${escapeHtml(r.job_name || '—')}</td></tr>`;
+                <td>${job ? `<span>${escapeHtml(job)}</span>` : ''}${escapeHtml(usageJobName(r, '—'))}</td></tr>`;
         }).join('') : '<tr><td colspan="4">No usage recorded yet.</td></tr>';
         for (const button of body.querySelectorAll('button')) {
             const row = visible[button.dataset.index];
@@ -1380,7 +1389,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
         } else {
             prompt = `Set total usage from this roll to ${grams} g? ${usagePreview(row, grams)}`;
         }
-        if (!confirm(`Print #${row.job_id} · ${row.job_name || 'Untitled'} · ${timestampLabel(row.timestamp)}\n\n${prompt}`)) return;
+        if (!confirm(`Print #${row.job_id} · ${usageJobName(row, 'Untitled')} · ${timestampLabel(row.timestamp)}\n\n${prompt}`)) return;
         const message = form ? form.querySelector('.usage-result') : feedback;
         lock(true);
         if (form) for (const field of form.elements) field.disabled = true;

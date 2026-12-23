@@ -177,8 +177,11 @@ def history_plans(hits, serial):
             # never a reason to fall back to an older plate with the same name.
             following = ordered[index + 1][0] if index + 1 < len(ordered) else None
             unique = (not index or ordered[index - 1][0] != start) and following != start
-            if (usable and unique and stopped and "ams_grams" in plan
-                    and isinstance(plan.get("title"), str) and plan["title"].strip()):
+            if (usable and unique and "ams_grams" in plan
+                    and isinstance(plan.get("title"), str) and plan["title"].strip()
+                    and (stopped or _valid_interrupted_plan(
+                        hit, {_slot_number(v) for v in hit.get("amsMapping") or []},
+                        hit.get("amsDetailMapping") or []))):
                 plan["repeat_before"] = following
             yield plan
 
