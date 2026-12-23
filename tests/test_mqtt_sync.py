@@ -95,6 +95,65 @@ class MqttSyncTests(unittest.TestCase):
         self.assertFalse(self.bridge.sync_status()['pending'])
         self.assertEqual('requested', self.bridge.request_sync())
 
+    def test_sparse_reprints_get_one_read_only_refresh_per_attempt(self):
+        self.connect()
+        self.report({'gcode_state': 'IDLE', 'ams': {'ams': [{'tray': []}]}})
+        for count, fields in enumerate(({'subtask_name': 'Plate', 'subtask_id': '0'},
+                                        {'subtask_id': '202'}, {'subtask_name': 'Plate'}), 2):
+            self.report({'gcode_state': 'PREPARE', **fields})
+            self.tick(2)
+            self.report({'gcode_state': 'RUNNING'})
+            self.tick(2)
+            self.assertEqual(count - 1, self.client.publish.call_count)
+            self.tick(1)
+            self.assertEqual(count, self.client.publish.call_count)
+            topic, payload = self.client.publish.call_args.args
+            self.assertEqual('device/printer/request', topic)
+            self.assertEqual({'pushing': {'command': 'pushall', 'sequence_id': '0'}}, json.loads(payload))
+            self.assertEqual(0, self.bridge.sync_status()['retry_after'])
+            # Missing metadata even in a full report must not cause a loop.
+            self.report({'gcode_state': 'RUNNING', 'msg': 0, 'ams': {'ams': [{'tray': []}]}})
+            self.report({'gcode_state': 'PAUSE'})
+            self.report({'gcode_state': 'RUNNING', 'mc_percent': 12})
+            self.tick(60)
+            self.assertEqual(count, self.client.publish.call_count)
+            self.report({'gcode_state': 'FAILED'})
+        self.client.disconnect.assert_not_called()
+
+    def test_deltas_cancel_probe_and_new_task_id_rearms_without_terminal_report(self):
+        self.connect()
+        self.report({'gcode_state': 'PREPARE', 'subtask_name': 'Plate'})
+        self.report({'gcode_state': 'RUNNING'})
+        self.report({'subtask_id': '115'})
+        self.tick(35)
+        self.client.publish.assert_called_once()
+        self.report({'subtask_id': '116'})
+        self.tick(5)
+        self.assertEqual(2, self.client.publish.call_count)
+        self.report({'gcode_state': 'FAILED'})
+        self.report({'gcode_state': 'RUNNING'})
+        self.report({'gcode_state': 'CANCELLED'})
+        self.tick(35)
+        self.assertEqual(2, self.client.publish.call_count)
+
+    def test_manual_and_reconnect_requests_coalesce_with_scheduled_print_refresh(self):
+        self.connect()
+        self.report({'gcode_state': 'RUNNING', 'ams': {'tray_now': '1'}})
+        self.assertEqual('requested', self.bridge.request_sync())
+        self.tick(1)
+        self.tick(31)
+        self.assertEqual(2, self.client.publish.call_count)
+        self.report({'gcode_state': 'FAILED'})
+        self.report({'gcode_state': 'RUNNING'})
+        self.bridge._handle_disconnect(self.client, None, None, 0, None)
+        self.connect()
+        self.report({'gcode_state': 'RUNNING'})
+        self.tick(35)
+        self.assertEqual(3, self.client.publish.call_count)
+        self.tick(145)
+        self.assertEqual(4, self.client.publish.call_count)  # Normal stale-session probe.
+        self.assertTrue(self.tick(30))
+
     def test_recovery_during_grace_does_not_revive_a_stale_feed(self):
         self.connect()
         self.report({'ams': {'tray_now': '1'}})

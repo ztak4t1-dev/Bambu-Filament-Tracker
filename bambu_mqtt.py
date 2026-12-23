@@ -266,6 +266,7 @@ class BambuMQTTClient:
     STALE_AFTER_SECONDS = 180
     RESPONSE_TIMEOUT_SECONDS = 30
     MANUAL_COOLDOWN_SECONDS = 10
+    PRINT_METADATA_GRACE_SECONDS = 5
     SILENCE_RETRY_SECONDS = 300
     MAX_SILENCE_RETRY_SECONDS = 1800
     NETWORK_RETRY_SECONDS = 2
@@ -297,6 +298,8 @@ class BambuMQTTClient:
         self._pending_until = 0
         self._manual_after = 0
         self._probe_after = 0
+        self._print_identity = None
+        self._print_probe_at = None
         self._reconnect_at = None
         self._reconnect_after = 0
         self._silence_retry = self.SILENCE_RETRY_SECONDS
@@ -378,14 +381,40 @@ class BambuMQTTClient:
             self._wake.set()
             return 'requested' if self._connected_at is not None else 'reconnecting'
 
-    def _observe_telemetry(self, report, updated):
+    def _schedule_print_probe(self, report, previous_state, now):
+        """Give sparse print metadata a chance to arrive, then request it once."""
+        state = self.state.gcode_state
+        if state in ('IDLE', 'FINISH', 'FAILED', 'CANCELED', 'CANCELLED'):
+            self._print_identity = self._print_probe_at = None
+            return
+        if state not in ('PREPARE', 'RUNNING', 'PAUSE'):
+            return
+        fields = {}
+        for key in ('subtask_id', 'gcode_start_time', 'subtask_name'):
+            value = report.get(key)
+            if type(value) in (str, int) and str(value).strip() not in ('', '0', '-1'):
+                fields[key] = str(value).strip()
+        # Reprints often have the same title. Only a new attempt can arm a
+        # probe, never the reply to a probe or a pause/resume transition.
+        if (self._print_identity is None
+                or (state == 'PREPARE' and previous_state in ('RUNNING', 'PAUSE'))
+                or any(key in fields and key in self._print_identity and fields[key] != self._print_identity[key]
+                       for key in ('subtask_id', 'gcode_start_time'))):
+            self._print_identity = {}
+            self._print_probe_at = max(now + self.PRINT_METADATA_GRACE_SECONDS, self._pending_until)
+        self._print_identity.update(fields)
+        if 'subtask_id' in self._print_identity and 'subtask_name' in self._print_identity:
+            self._print_probe_at = None
+
+    def _observe_telemetry(self, report, updated, previous_state):
         # Exclude command replies (including calibration tables) and empty envelopes.
         # Idle machines may send only a fan, temperature or Wi-Fi delta.
         command = report.get('command')
         if command not in (None, 'push_status'):
             return
         ams = report.get('ams') or {}
-        if not (updated or ams or 'vt_tray' in report or 'vir_slot' in report or 'wifi_signal' in report):
+        if not (updated or ams or 'vt_tray' in report or 'vir_slot' in report or 'wifi_signal' in report
+                or 'subtask_id' in report or 'gcode_start_time' in report):
             metadata = {'command', 'sequence_id', 'msg', 'result', 'reason', 'error', 'error_code'}
             if command != 'push_status' or not report.keys() - metadata:
                 return
@@ -394,6 +423,7 @@ class BambuMQTTClient:
             isinstance(unit, dict) and isinstance(unit.get('tray'), list) for unit in units)
         with self._sync_lock:
             now = time.monotonic()
+            self._schedule_print_probe(report, previous_state, now)
             if self._silent(now):
                 self._feed_confirmed = False
             if 'tray_now' in ams:
@@ -426,8 +456,10 @@ class BambuMQTTClient:
                 self._probe_after = now + self.STALE_AFTER_SECONDS
                 if now >= self._reconnect_after:
                     self._reconnect_at = now + self.RESPONSE_TIMEOUT_SECONDS
-            elif not self._wake.is_set():
+            elif not self._wake.is_set() and (self._print_probe_at is None or now < self._print_probe_at):
                 return False
+            # A manual refresh or a stale-session probe also requests the same data.
+            self._print_probe_at = None
             self._wake.clear()
         self.request_push_all()
         return False
@@ -442,6 +474,7 @@ class BambuMQTTClient:
                 self._received_report = self._feed_confirmed = False
                 self._probe_after = self._connected_at + self.STALE_AFTER_SECONDS
                 self._reconnect_at = None
+                self._print_probe_at = None  # The startup pushall covers the open print.
                 self._wake.clear()  # The startup pushall also serves an offline request.
             self.calibration_profiles.reset()
             logger.info("=" * 50)
@@ -515,6 +548,7 @@ class BambuMQTTClient:
                 except Exception:
                     logger.exception("Could not refresh calibration profiles")
                 external_changes = self.state.update_external_spool(print_data)
+                previous_state = self.state.gcode_state
                 updated = self._parse_print_data(print_data)
 
                 # Fire AMS callbacks
@@ -548,7 +582,7 @@ class BambuMQTTClient:
                     except Exception:
                         logger.exception("Print report callback error")
 
-                self._observe_telemetry(print_data, updated)
+                self._observe_telemetry(print_data, updated, previous_state)
 
         except json.JSONDecodeError:
             logger.error("Failed to parse MQTT message")

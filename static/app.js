@@ -381,11 +381,14 @@ function renderPrinterStatus(live) {
     refreshOpenSpool(spoolsData);
 
     const printInfo = document.getElementById('print-info');
-    if (live && status.gcode_state === 'RUNNING' && status.job_name) {
+    if (live && status.gcode_state === 'RUNNING') {
         printInfo.style.display = 'flex';
-        document.getElementById('print-job-name').textContent = status.job_name;
-        document.getElementById('print-percent').textContent = status.progress + '%';
-        document.getElementById('print-bar-fill').style.width = status.progress + '%';
+        const name = typeof status.job_name === 'string' && status.job_name.trim();
+        document.getElementById('print-job-name').textContent = name || 'Printing';
+        const percent = Number(status.progress ?? NaN);
+        const valid = percent >= 0 && percent <= 100;
+        document.getElementById('print-percent').textContent = valid ? percent + '%' : '—';
+        document.getElementById('print-bar-fill').style.width = valid ? percent + '%' : '0%';
     } else {
         printInfo.style.display = 'none';
     }
@@ -1181,14 +1184,21 @@ function printUsageEvent(row) {
             : row.usage_kind === 'partial' ? 'Partial estimate' : 'Print estimate';
         lines.push(kind + ' · ' + row.estimated_grams + ' g');
     }
-    if (!row.open && !row.estimate_debited) lines.push('History only');
-    if (row.open && row.roll_confirmed && !row.can_confirm_roll) lines.push('Roll confirmed');
+    if (!row.open && !row.estimate_debited) {
+        const pending = {
+            cloud: 'Waiting for a matching cloud print',
+            gap: row.can_confirm_roll ? 'Connection gap · check the roll' : 'Connection gap · roll unknown',
+            multiple: 'Multiple feeds · usage per roll unknown',
+            progress: 'No reliable progress reading',
+        };
+        lines.push(Object.hasOwn(pending, row.usage_pending) ? pending[row.usage_pending] : 'History only');
+    }
+    if (row.roll_confirmed && !row.can_confirm_roll && !row.estimate_debited) lines.push('Roll confirmed');
     return lines.map(text => '<span>' + escapeHtml(text) + '</span>').join('');
 }
 
 function usageActionLabel(row) {
-    if (row.open) return row.can_confirm_roll ? 'Confirm same roll' : '';
-    if (!row.can_adjust) return '';
+    if (row.open || !row.can_adjust) return '';
     return Number.isFinite(row.estimated_grams) ? 'Edit usage' : 'Set usage';
 }
 
@@ -1199,14 +1209,14 @@ function usagePreview(row, grams) {
     return 'Remaining weight will ' + (difference > 0 ? 'decrease' : 'increase') + ' by ' + Math.abs(difference) + ' g.';
 }
 
-async function postPrintUsage(trayUuid, row, grams) {
+async function postPrintUsage(trayUuid, row, grams, confirmRoll = row.open) {
     const payload = { timestamp: row.timestamp };
-    if (!row.open) {
+    if (!confirmRoll) {
         payload.grams = grams;
         payload.expected_grams = row.estimated_grams ?? null;
     }
     const path = `/api/spools/${encodeURIComponent(trayUuid)}/print-usage/${row.job_id}`;
-    const res = await fetch(path + (row.open ? '/confirm-roll' : ''), {
+    const res = await fetch(path + (confirmRoll ? '/confirm-roll' : ''), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
         body: JSON.stringify(payload),
@@ -1264,6 +1274,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
             const amount = [quantity(r.remaining_grams, ' g', ''), quantity(r.remain_percent, '%', '')].filter(Boolean);
             return `<tr><td>${escapeHtml(timestampLabel(r.timestamp))}</td>
                 <td>${r.print ? printUsageEvent(r) : 'Reading'}
+                    ${r.can_confirm_roll ? `<button type="button" data-index="${index}" data-confirm="roll" aria-label="Confirm same roll for print ${escapeHtml(job)}">Confirm same roll</button>` : ''}
                     ${action ? `<button type="button" data-index="${index}" aria-label="${action} for print ${escapeHtml(job)}">${action}</button>` : ''}
                 </td>
                 <td class="${amount.length ? 'usage-remaining' : 'usage-unknown'}">${amount.join('<br>') || '—'}</td>
@@ -1274,7 +1285,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
             button.onclick = () => {
                 if (save.disabled) return;
                 feedback.textContent = '';
-                if (row.open) submit(row, button);
+                if (button.dataset.confirm === 'roll') submit(row, button);
                 else edit(row, button);
             };
         }
@@ -1334,7 +1345,8 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
 
     async function submit(row, button, form) {
         const grams = form?.querySelector('input').valueAsNumber;
-        const prompt = row.open
+        const confirmRoll = !form;
+        const prompt = confirmRoll
             ? 'Only confirm if the same roll stayed in this slot throughout the connection gap. This allows the print estimate to count toward remaining weight.'
             : `Set total usage from this roll to ${grams} g? ${usagePreview(row, grams)}`;
         if (!confirm(`Print #${row.job_id} · ${row.job_name || 'Untitled'} · ${timestampLabel(row.timestamp)}\n\n${prompt}`)) return;
@@ -1344,7 +1356,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
         message.textContent = 'Saving…';
         let saved = false;
         try {
-            await postPrintUsage(spool.tray_uuid, row, grams);
+            await postPrintUsage(spool.tray_uuid, row, grams, confirmRoll);
             saved = true;
             await loadAll();
             if (!stillOpen()) return;
@@ -1353,7 +1365,7 @@ function renderUsageHistory(spool, focusJob = null, currentPage = 0) {
             // Rebuild only the history and read-only details. Keep any pending spool edits.
             renderSpoolInfo(withPrinterSettings(updated));
             renderUsageHistory(updated, row.job_id);
-            feedback.textContent = row.open ? 'Roll confirmed for print #' + row.job_id + '.'
+            feedback.textContent = confirmRoll ? 'Roll confirmed for print #' + row.job_id + '.'
                 : `Saved ${grams} g for print #${row.job_id}.`;
         } catch (err) {
             if (!stillOpen()) return;

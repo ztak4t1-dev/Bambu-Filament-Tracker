@@ -14,13 +14,24 @@ const reprint = { job_id: 12, timestamp: '2026-12-22T12:30:00', terminal_state: 
 
 function dashboard() {
     const posts = [];
-    const buttons = [{ dataset: { index: '0' } }, { dataset: { index: '1' } }];
+    const buttons = [];
     const elements = {
-        'usage-rows': { isConnected: true, querySelectorAll: () => buttons },
+        'usage-rows': {
+            isConnected: true,
+            querySelectorAll: () => buttons,
+            set innerHTML(html) {
+                this.html = html;
+                buttons.length = 0;
+                for (const [, index, confirm] of html.matchAll(/<button [^>]*?data-index="(\d+)"(?: data-confirm="(\w+)")?/g)) {
+                    buttons.push({ dataset: { index, confirm } });
+                }
+            },
+            get innerHTML() { return this.html; },
+        },
         'modal-overlay': { classList: { contains: () => true } },
     };
     const ui = vm.createContext({
-        document: { getElementById: id => elements[id] ??= {}, addEventListener() {},
+        document: { getElementById: id => elements[id] ??= { style: {}, setAttribute() {} }, addEventListener() {},
             querySelector: () => ({ content: 'example' }) },
         BRAND_ARTWORK: [],
         async fetch(url, options) {
@@ -32,6 +43,40 @@ function dashboard() {
     ui.drawUsageChart = ui.renderSpoolInfo = ui.loadAll = () => {};
     return { ui, elements, posts, buttons };
 }
+
+test('the live header keeps progress for a running print without a name', () => {
+    const { ui, elements } = dashboard();
+    ui.renderAMS = ui.renderInventory = ui.refreshOpenSpool = () => {};
+    const status = vm.runInContext('statusData', ui);
+    Object.assign(status, { gcode_state: 'RUNNING', job_name: '  ', progress: 19 });
+    ui.setPrinterStatus({ state: 'connected' });
+    assert.equal(elements['print-info'].style.display, 'flex');
+    assert.equal(elements['print-job-name'].textContent, 'Printing');
+    assert.equal(elements['print-percent'].textContent, '19%');
+    assert.equal(elements['print-bar-fill'].style.width, '19%');
+    ui.setPrinterStatus({ state: 'stale' });
+    assert.equal(elements['print-info'].style.display, 'none');
+    status.gcode_state = 'FAILED';
+    ui.setPrinterStatus({ state: 'connected' });
+    assert.equal(elements['print-info'].style.display, 'none');
+});
+
+test('history explains unresolved cancellations without echoing unknown server text', () => {
+    const { ui } = dashboard();
+    const pending = { ...stopped, estimated_grams: null, estimate_debited: null };
+    for (const [reason, expected] of [
+        ['cloud', /Waiting for a matching cloud print/], ['progress', /No reliable progress/],
+        ['multiple', /Multiple feeds/], ['gap', /Connection gap · roll unknown/],
+    ]) {
+        const label = ui.printUsageEvent({ ...pending, usage_pending: reason });
+        assert.match(label, expected);
+        assert.doesNotMatch(label, /History only/);
+    }
+    const unknown = ui.printUsageEvent({ ...pending, usage_pending: '<script>' });
+    assert.match(unknown, /History only/);
+    assert.doesNotMatch(unknown, /<script>/);
+    assert.doesNotMatch(ui.printUsageEvent({ ...stopped, usage_pending: 'cloud' }), /Waiting/);
+});
 
 test('a partial estimate, a manual correction, and an undeducted legacy feed stay distinct', () => {
     const { ui } = dashboard();
@@ -83,6 +128,32 @@ test('a reprint with the same name requires explicit confirmation of its own rol
     assert.deepEqual(posts[0].body, { timestamp: reprint.timestamp });
     assert.match(table.innerHTML, /Roll confirmed/);
     assert.doesNotMatch(table.innerHTML, /Confirm same roll/);
+});
+
+test('a stopped print with a connection gap allows both roll confirmation and a manual total', async () => {
+    const { ui, elements, buttons, posts } = dashboard();
+    const row = { ...stopped, usage_pending: 'gap', estimated_grams: null, estimate_debited: null,
+        can_confirm_roll: true };
+    const spool = { tray_uuid: 'roll', print_usage: [row] };
+    ui.renderUsageHistory(spool);
+    const table = elements['usage-rows'];
+    assert.match(table.innerHTML, /Connection gap · check the roll/);
+    assert.match(table.innerHTML, /Confirm same roll for print #11[\s\S]*Set usage for print #11/);
+    assert.equal(buttons.length, 2);
+    ui.confirm = prompt => { assert.match(prompt, /Only confirm if the same roll/); return true; };
+    ui.fetchJSON = async () => ({ ...spool, print_usage: [
+        { ...row, can_confirm_roll: false, roll_confirmed: 1, usage_pending: 'cloud' },
+    ] });
+    buttons[0].onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(posts[0].url, '/api/spools/roll/print-usage/11/confirm-roll');
+    assert.deepEqual(posts[0].body, { timestamp: row.timestamp });
+    assert.match(elements['usage-feedback'].textContent, /Roll confirmed for print #11/);
+    assert.match(table.innerHTML, /Waiting for a matching cloud print/);
+    assert.doesNotMatch(table.innerHTML, /Confirm same roll/);
+    await ui.postPrintUsage('roll', row, 9);
+    assert.equal(posts[1].url, '/api/spools/roll/print-usage/11');
+    assert.deepEqual(posts[1].body, { timestamp: row.timestamp, grams: 9, expected_grams: null });
 });
 
 test('a background estimate refresh never overwrites an edit started during the request', async () => {

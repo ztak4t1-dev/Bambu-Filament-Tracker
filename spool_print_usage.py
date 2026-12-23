@@ -1,9 +1,12 @@
 """Track which rolls the printer selected during each observed print job."""
 
+from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
+import logging
 import math
 
+logger = logging.getLogger(__name__)
 STOPPED = ('FAILED', 'CANCELED', 'CANCELLED')
 
 
@@ -84,7 +87,10 @@ def for_spool(conn, tray_uuid, spool=None):
                COALESCE(a.finished_at, e.finished_at) AS estimate_finished_at,
                CASE WHEN m.job_id IS NOT NULL THEN 1 WHEN e.job_id IS NOT NULL THEN 1
                     ELSE a.debited END AS estimate_debited,
-               m.adjusted_at, EXISTS(SELECT 1 FROM ams_print_slots x WHERE x.job_id=j.id
+               m.adjusted_at,
+               EXISTS(SELECT 1 FROM ams_print_slots x WHERE x.job_id=j.id AND x.interrupted=1) AS gap,
+               EXISTS(SELECT 1 FROM spool_print_feeds x WHERE x.job_id=j.id AND x.tray_uuid!=f.tray_uuid) AS multiple,
+               EXISTS(SELECT 1 FROM ams_print_slots x WHERE x.job_id=j.id
                                     AND x.tray_uuid=f.tray_uuid AND x.confirmed_at IS NOT NULL) AS roll_confirmed
         FROM spool_print_feeds f JOIN spool_print_jobs j ON j.id = f.job_id
         LEFT JOIN external_print_estimates e ON e.job_id = j.id
@@ -117,7 +123,13 @@ def for_spool(conn, tray_uuid, spool=None):
             and row['estimate_debited'] != 0 and spool['remaining_grams'] is not None
             and (not last_remount or row['timestamp'] >= last_remount)
             and spool['baseline_at'] and row['timestamp'] >= spool['baseline_at'])
-        entry['can_confirm_roll'] = bool(spool and row['open'] and continuity_candidate(conn, spool, row))
+        entry['usage_pending'] = None
+        if stopped and not kind and entry['can_adjust']:
+            entry['usage_pending'] = ('progress' if not row['progress'] else 'multiple' if row['multiple']
+                                      else 'gap' if row['gap'] else 'cloud')
+        entry['can_confirm_roll'] = bool(spool and (row['open'] or entry['usage_pending'] == 'gap')
+                                         and continuity_candidate(conn, spool, row))
+        del entry['gap'], entry['multiple']
         result.append(entry)
     return result
 
@@ -198,7 +210,8 @@ def has_pending_external(conn):
         SELECT 1 FROM spool_print_jobs j
         JOIN spool_print_feeds f ON f.job_id = j.id
         JOIN spools s ON s.tray_uuid = f.tray_uuid
-        WHERE j.open = 0 AND (j.task IS NOT NULL OR j.name IS NOT NULL)
+        WHERE j.open = 0 AND (j.task IS NOT NULL OR j.name IS NOT NULL
+                              OR (j.terminal_state IN ('FAILED','CANCELED','CANCELLED') AND j.ended_at IS NOT NULL))
           AND s.source = 'external' AND s.manual_remain_percent IS NOT NULL
           AND COALESCE(s.manual_spool_weight, s.spool_weight, 0) > 0
           AND f.timestamp >= s.external_baseline_at
@@ -214,7 +227,8 @@ def has_pending_ams(conn):
     return conn.execute("""
         SELECT 1 FROM ams_print_slots f JOIN spool_print_jobs j ON j.id = f.job_id
         JOIN spools s ON s.tray_uuid = f.tray_uuid
-        WHERE j.open = 0 AND (j.task IS NOT NULL OR j.name IS NOT NULL)
+        WHERE j.open = 0 AND (j.task IS NOT NULL OR j.name IS NOT NULL
+                              OR (j.terminal_state IN ('FAILED','CANCELED','CANCELLED') AND j.ended_at IS NOT NULL))
           AND s.source = 'ams' AND s.is_rfid = 0 AND f.interrupted = 0
           AND NOT EXISTS (SELECT 1 FROM print_usage_adjustments m WHERE m.job_id=j.id AND m.tray_uuid=f.tray_uuid)
           AND (COALESCE(j.terminal_state,'') NOT IN ('FAILED','CANCELED','CANCELLED')
@@ -243,32 +257,128 @@ def _milligrams(grams):
     return round(grams * 1000)
 
 
-def _matched_job(conn, task):
+def _window(task):
     started = _utc_timestamp(task.get("started_at"))
     finished = _utc_timestamp(task.get("finished_at"))
     task_id = _identifier(task.get("task_id"))
     if not task_id or not started or not finished or started >= finished:
         return None
+    return task_id, started, finished
+
+
+def _completed_job(conn, task, window):
+    task_id, started, finished = window
     # The feed timestamp describes an actual RUNNING observation. Names alone can repeat on reprints.
     jobs = conn.execute("""
         SELECT DISTINCT j.id, j.name, j.open, j.terminal_state, j.progress FROM spool_print_jobs j
         JOIN spool_print_feeds f ON f.job_id = j.id
         WHERE (j.task = ? OR (j.task IS NULL AND j.name = ?))
           AND f.timestamp BETWEEN ? AND ?""", (task_id, task.get("title"), started, finished)).fetchall()
-    if len(jobs) != 1 or jobs[0]["open"]:
+    if len(jobs) != 1 or jobs[0]["open"] or jobs[0]['terminal_state'] in STOPPED:
         return None
-    job = jobs[0]
-    stopped = job['terminal_state'] in STOPPED
-    if stopped != bool(task.get('cancelled')):
-        return None
-    if stopped:
-        # A cloud weight describes the entire plate. A single progress value
-        # is usable only for one known feed and a matching terminal event.
-        if not job['progress'] or not 1 <= job['progress'] < 100:
-            return None
-        if conn.execute("SELECT count(*) FROM spool_print_feeds WHERE job_id=?", (job['id'],)).fetchone()[0] != 1:
-            return None
-    return job, task_id, started, finished
+    return jobs[0], task_id, started, finished
+
+
+def _seconds(a, b):
+    return (datetime.fromisoformat(a) - datetime.fromisoformat(b)).total_seconds()
+
+
+def _title(value):
+    return ' '.join(value.split()) if isinstance(value, str) else ''
+
+
+def _stop_matches(job, task, window):
+    """Compare independent printer and cloud observations of one attempted print."""
+    task_id, started, finished = window
+    if job['task'] and job['task'] != task_id:
+        return False
+    name, title = _title(job['name']), _title(task.get('title'))
+    if not job['task'] and name and title and name != title:
+        return False
+    if job['source'] == 'ams':
+        amounts = task.get('ams_grams')
+        if not isinstance(amounts, dict) or set(amounts) != {job['slot']}:
+            return False
+    elif 'grams' not in task or 'ams_grams' in task:
+        return False
+    # A tray can already be selected on the first RUNNING packet. The
+    # cloud may stamp the task several seconds later, even on a reprint.
+    if job['first_feed'] > finished or started > job['ended_at']:
+        return False
+    start_lag = _seconds(job['first_feed'], started)
+    end_lag = abs(_seconds(job['ended_at'], finished))
+    if job['task'] and start_lag >= 0:
+        return True
+    if start_lag < -120 or end_lag > 120:
+        return False
+    # For a nameless delta stream require BOTH boundaries near the cloud
+    # task. The first actual selection can trail the printer's preparation.
+    return bool(job['task'] or (name and title) or (start_lag <= 900 and end_lag <= 60))
+
+
+def match_prints(conn, tasks):
+    """Resolve stopped attempts one-to-one across the entire cloud response."""
+    plans, conflicts = {}, set()
+    for task in tasks:
+        window = _window(task)
+        if not window:
+            continue
+        if not task.get('cancelled'):
+            match = _completed_job(conn, task, window)
+            if match:
+                yield task, match
+            continue
+        key = window[0]
+        if key in plans and plans[key][0] != task:
+            conflicts.add(key)
+        plans[key] = task, window
+
+    candidates = defaultdict(list)
+    owners = defaultdict(set)
+    jobs = conn.execute("""
+        SELECT j.*, f.timestamp AS first_feed, s.source, a.slot, a.interrupted,
+               EXISTS(SELECT 1 FROM print_usage_adjustments m WHERE m.job_id=j.id) AS manual,
+               EXISTS(SELECT 1 FROM ams_print_estimates e WHERE e.job_id=j.id) OR
+               EXISTS(SELECT 1 FROM external_print_estimates e WHERE e.job_id=j.id) AS estimated
+        FROM spool_print_jobs j JOIN spool_print_feeds f ON j.id=f.job_id
+        JOIN spools s ON s.tray_uuid=f.tray_uuid
+        LEFT JOIN ams_print_slots a ON a.job_id=j.id AND a.tray_uuid=f.tray_uuid
+        WHERE j.open=0 AND j.terminal_state IN ('FAILED','CANCELED','CANCELLED')
+          AND j.progress BETWEEN 1 AND 99 AND j.ended_at IS NOT NULL AND s.is_rfid=0
+          AND (SELECT COUNT(*) FROM spool_print_feeds x WHERE x.job_id=j.id)=1
+          AND (SELECT COUNT(*) FROM ams_print_slots x WHERE x.job_id=j.id)<=1
+        ORDER BY j.id DESC""").fetchall()
+    for job in jobs:
+        for key, (task, window) in plans.items():
+            if _stop_matches(job, task, window):
+                candidates[job['id']].append(key)
+                owners[key].add(job['id'])
+
+    for index, job in reversed(list(enumerate(jobs))):
+        if job['manual'] or job['estimated']:
+            continue
+        keys = candidates[job['id']]
+        if job['interrupted'] or len(keys) != 1 or keys[0] in conflicts or len(owners[keys[0]]) != 1:
+            if index < 6:
+                _log_pending(job, plans, len(keys))
+            continue
+        task, (key, start, end) = plans[keys[0]]
+        # Check the full union for swaps, including any skew at either end.
+        yield task, (job, key, min(start, job['first_feed']), max(end, job['ended_at']))
+
+
+def _log_pending(job, plans, count):
+    """Keep device IDs, task IDs, filenames and credentials out of diagnostics."""
+    nearest = min(plans.values(), key=lambda p: abs(_seconds(job['ended_at'], p[1][2])), default=None)
+    detail = 'no interrupted plans'
+    if nearest:
+        task, (key, start, end) = nearest
+        detail = ('feed-start=%ds stop-end=%ds same_id=%s same_title=%s plan_g=%s' % (
+            _seconds(job['first_feed'], start), _seconds(job['ended_at'], end),
+            job['task'] == key, _title(job['name']) == _title(task.get('title')),
+            task.get('ams_grams', task.get('grams'))))
+    logger.info("Stopped print #%s pending: slot=%s gap=%s id_present=%s name_present=%s matches=%d; %s",
+                job['id'], job['slot'], bool(job['interrupted']), bool(job['task']), bool(job['name']), count, detail)
 
 
 def _usage_mg(job, planned):
@@ -282,11 +392,10 @@ def _adjusted(conn, job_id, uid):
                         (job_id, uid)).fetchone() is not None
 
 
-def apply_external_estimate(conn, task, record_level):
+def apply_external_estimate(conn, task, match, record_level):
     """Debit exactly one locally observed roll for a verified, external-only task."""
     used_mg = _milligrams(task.get("grams"))
-    match = _matched_job(conn, task) if used_mg else None
-    if not match:
+    if not used_mg:
         return False
     job, task_id, started, finished = match
     rolls = conn.execute("""SELECT s.* FROM spool_print_feeds f LEFT JOIN spools s ON s.tray_uuid = f.tray_uuid
@@ -324,11 +433,10 @@ def apply_external_estimate(conn, task, record_level):
     return True
 
 
-def apply_ams_estimates(conn, task, record_level):
+def apply_ams_estimates(conn, task, match, record_level):
     """Debit each mapped slot only with one observed physical occupant throughout the print."""
     amounts = task.get("ams_grams")
-    match = _matched_job(conn, task) if isinstance(amounts, dict) and amounts else None
-    if not match:
+    if not isinstance(amounts, dict) or not amounts:
         return 0
     job, task_id, started, finished = match
     if conn.execute("""SELECT 1 FROM ams_print_estimates WHERE (job_id=? AND cloud_task!=?)
@@ -405,6 +513,7 @@ class PrintUsageRecorder:
     def reset_connection(self):
         self.state = None
         self.saw_feed = False
+        self.recent_idle = None
         self._reset_job()
 
     def _reset_job(self):
@@ -454,6 +563,17 @@ class PrintUsageRecorder:
                         if terminal in STOPPED and sample is not self._NO_SAMPLE:
                             progress = sample
                         self._close(conn, current, terminal, progress)
+                        self.recent_idle = current['id'] if terminal == 'IDLE' else None
+                    elif state in STOPPED and self.state == 'IDLE' and self.recent_idle:
+                        # Some devices send IDLE immediately before FAILED. Only
+                        # upgrade the same transition, never a previous print.
+                        last = conn.execute("SELECT * FROM spool_print_jobs WHERE id=? AND terminal_state='IDLE'",
+                                            (self.recent_idle,)).fetchone()
+                        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+                        if (last and 0 <= _seconds(now, last['ended_at']) <= 30
+                                and not self._changed_job(dict(last), details)):
+                            self._close(conn, last, state, last['progress'] if sample is self._NO_SAMPLE else sample)
+                        self.recent_idle = None
                 self._reset_job()
             self.state = state
             if state != "PREPARE":
@@ -465,6 +585,7 @@ class PrintUsageRecorder:
         self.job.update(details)
         if state:
             self.state = state
+            self.recent_idle = None
         if self.state not in ("RUNNING", "PAUSE"):
             return
         progress_changed = sample is not self._NO_SAMPLE and sample != self.progress

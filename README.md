@@ -50,6 +50,10 @@ Each roll also supports a custom name, notes, a usage chart and low-stock alerts
 
 When a print fails or is canceled, Tracker saves the last usable progress reading. For a single verified feed, it multiplies the planned grams from Bambu Cloud by that percentage and records a **Partial estimate** once the cloud history arrives. For example, 25% of a 120 g plan gives 30 g. Progress can differ from actual extrusion. A pause leaves the job open.
 
+If the printer omits the print name or task ID at startup, Tracker requests a fresh status report. After a stop it checks cloud history promptly and retries while the cloud catches up. Even when both identifiers are missing, Tracker can match a single feed by the observed start and stop times if only one cloud plan fits and no other local attempt could claim that plan. Each attempt uses its own planned weight. A conflicting task ID or two plausible matches leaves the job pending.
+
+If the connection dropped during an interrupted print, **Usage History** can offer **Confirm same roll** after the stop as well. Confirm only when the same physical roll stayed in the slot. This triggers a fresh history check. A manual correction always takes priority over a later cloud estimate.
+
 Open the roll's **Usage History** to check the result. For an eligible untagged roll, choose **Edit usage** to correct the estimate or **Set usage** to record a missing amount. Enter the total grams used by that print on that roll. Tracker applies only the difference and preserves later prints. A new weighing supersedes older usage. Tracker skips automatic partial deductions for ambiguous or multi-roll jobs, missing plans, unconfirmed gaps and missing progress. Older records without progress can be corrected manually.
 
 ## Requirements

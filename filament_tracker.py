@@ -91,8 +91,9 @@ class FilamentTracker:
             self._external_inventory_matched = self._external_matches(self._mounted_external(conn))
         self._app = self._create_flask_app()
         self._print_usage = spool_print_usage.PrintUsageRecorder(self._get_conn, self._db_lock)
+        self.usage_refresh = threading.Event()
         if bridge and hasattr(bridge, 'on_report'):
-            bridge.on_report(lambda report: self._print_usage.observe(report, self._confirmed_feed()))
+            bridge.on_report(self._observe_print)
             if hasattr(bridge, 'on_report_gap'):
                 bridge.on_report_gap(self._reset_live_state)
             if hasattr(bridge, 'on_connect'):
@@ -423,6 +424,12 @@ class FilamentTracker:
     def _confirmed_feed(self):
         return -1 if self._tray_now == 254 and not self._external_inventory_matched else self._tray_now
 
+    def _observe_print(self, report):
+        previous = self._print_usage.state
+        self._print_usage.observe(report, self._confirmed_feed())
+        if previous != self._print_usage.state and self._print_usage.state in spool_print_usage.STOPPED:
+            self.usage_refresh.set()
+
     def has_pending_external_prints(self):
         with self._db_lock, closing(self._get_conn()) as conn:
             return spool_print_usage.has_pending_external(conn)
@@ -439,11 +446,18 @@ class FilamentTracker:
         with self._db_lock, closing(self._get_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             applied = 0
-            for task in tasks:
+            for task, match in spool_print_usage.match_prints(conn, tasks):
                 if 'ams_grams' in task:
-                    applied += spool_print_usage.apply_ams_estimates(conn, task, self._record_level)
+                    count = spool_print_usage.apply_ams_estimates(conn, task, match, self._record_level)
                 else:
-                    applied += spool_print_usage.apply_external_estimate(conn, task, self._record_level)
+                    count = spool_print_usage.apply_external_estimate(conn, task, match, self._record_level)
+                applied += count
+                if task.get('cancelled'):
+                    job = match[0]
+                    logger.info("Stopped print #%d matched: progress=%d%% plan=%s g recorded=%d",
+                                job['id'], job['progress'], task.get('ams_grams', task.get('grams')), count)
+                    if count and not job['name'] and isinstance(task.get('title'), str):
+                        conn.execute("UPDATE spool_print_jobs SET name=? WHERE id=?", (task['title'], job['id']))
         if applied:
             self._refresh_alerts()
         return applied
@@ -955,11 +969,13 @@ class FilamentTracker:
                     if not entry['can_confirm_roll']:
                         return jsonify(error="This print no longer needs confirmation or the roll changed."), 409
                     slot = row['last_ams_unit'] * 4 + row['last_tray_slot']
-                    if (tracker._confirmed_feed() != slot or tracker._print_usage.state != 'RUNNING'
+                    if entry['open'] and (tracker._confirmed_feed() != slot or tracker._print_usage.state != 'RUNNING'
                             or (tracker._sync_client and not tracker._sync_client.sync_status()['feed_confirmed'])):
                         return jsonify(error="Wait for the printer to report this slot in use."), 409
                     conn.execute("""UPDATE ams_print_slots SET interrupted=0, confirmed_at=?
                                     WHERE job_id=? AND slot=? AND tray_uuid=?""", (now, job_id, slot, tray_uuid))
+                    if not entry['open']:
+                        tracker.usage_refresh.set()
                 else:
                     if not entry['can_adjust'] or data['expected_grams'] != entry['estimated_grams']:
                         return jsonify(error="The estimate or roll changed. Reopen its history and verify the usage."), 409

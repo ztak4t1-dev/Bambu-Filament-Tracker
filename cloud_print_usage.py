@@ -192,7 +192,12 @@ def start_sync(tracker, mqtt_server, serial, token):
     stop = threading.Event()
 
     def run():
+        retries = 0
+        previous_summary = None
         while not stop.is_set():
+            if tracker.usage_refresh.is_set():
+                tracker.usage_refresh.clear()
+                retries = 2  # The cloud can finish indexing after the MQTT stop.
             delay = 60
             try:
                 if tracker.has_pending_prints():
@@ -201,12 +206,28 @@ def start_sync(tracker, mqtt_server, serial, token):
                     plans = sorted(chain(print_estimates(hits, serial), interrupted_estimates(hits, serial)),
                                    key=lambda task: str(task["finished_at"]))
                     applied = tracker.apply_print_estimates(plans)
+                    # Diagnose missing or delayed attempts without logging titles,
+                    # device identifiers, task IDs or the raw response.
+                    summary = [(str(t.get('status')), t.get('startTime'), t.get('endTime'), t.get('weight'))
+                               for t in hits[:5] if isinstance(t, dict) and t.get('deviceId') == serial]
+                    if summary != previous_summary:
+                        for state, start, end, weight in summary:
+                            if state.isdecimal() and isinstance(start, str) and _is_weight(weight):
+                                logger.info("Cloud print: state=%s start=%s end=%s plan_g=%s",
+                                            state[:3], start[:25], str(end)[:25], weight)
+                        previous_summary = summary
                     logger.info("Print usage estimates applied: %d (eligible cloud plans: %d, interrupted: %d)",
                                 applied, len(plans), sum(bool(p.get("cancelled")) for p in plans))
+                    if retries:
+                        delay = 30 if retries == 2 else 90
+                        retries -= 1
             except (OSError, http.client.HTTPException, ValueError, sqlite3.Error) as exc:
                 logger.warning("Print history sync will retry (%s)", exc)
                 delay = 300
-            stop.wait(delay)
+            # A new stop must not wait behind an older unresolved print.
+            for _ in range(delay // 10):
+                if stop.wait(10) or stop.is_set() or tracker.usage_refresh.is_set():
+                    break
 
     threading.Thread(target=run, daemon=True, name="print-usage-history").start()
     return stop
